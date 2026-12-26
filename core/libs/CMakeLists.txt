@@ -190,6 +190,10 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # PERF-RT-178: zero-copy AJM input view, multi-buffer concatenation and tail padding.
+    add_test_executable(ajm_input_view_tests tests/AjmInputView.cpp)
+    target_include_directories(ajm_input_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME ajm_input_view COMMAND ajm_input_view_tests)
     if(WIN32)
         # FIX-RT-081: handle-free mutexes (exclusion, recursion, timeouts, no handles left behind).
         add_test_executable(address_mutex_tests tests/AddressMutex.cpp
