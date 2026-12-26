@@ -199,13 +199,16 @@ static std::uint64_t GuestMonotonicNanos() {
         const std::uint64_t frequency = sceKernelGetTscFrequency();
         return Base{GetMonotonicNanos(), guestTsc(), frequency};
     }();
-    const std::uint64_t ticks = guestTsc() - base.tsc;
+    const std::uint64_t currentTsc = guestTsc();
+    const std::uint64_t ticks = currentTsc > base.tsc ? currentTsc - base.tsc : 0;
     const std::uint64_t nanos = base.nanos + static_cast<std::uint64_t>(static_cast<unsigned __int128>(ticks) * 1000000000ULL / base.frequency);
-    static std::atomic<std::uint64_t> last{0};
-    std::uint64_t previous = last.load(std::memory_order_relaxed);
-    while (nanos > previous && !last.compare_exchange_weak(previous, nanos, std::memory_order_relaxed)) {
+    // PERF-RT-177: RytyGpuGuestTsc is already globally monotonic via Common::GuestClock; clamp
+    // per-thread instead of bouncing a global atomic cache line on every monotonic clock read.
+    thread_local std::uint64_t last = 0;
+    if (nanos > last) {
+        last = nanos;
     }
-    return std::max(nanos, previous);
+    return last;
 }
 #else
 static std::uint64_t GuestMonotonicNanos() {
@@ -395,6 +398,11 @@ std::uint64_t KernelDiagWaker(const void* caller) {
     (void)caller;
     return 0;
 #endif
+}
+
+bool KernelWaitTraceNeeded() {
+    static const bool traceWaits = std::getenv("APS5_TRACE_WAITS") != nullptr;
+    return traceWaits || KernelDiagEnabled();
 }
 
 }  // extern "C++"
