@@ -190,6 +190,10 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # FIX-RT-176: libSceAudioOut queue sizing, underrun cushion, stall detection and lock ordering.
+    add_test_executable(audio_out_queue_tests tests/AudioOutQueue.cpp)
+    target_include_directories(audio_out_queue_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME audio_out_queue COMMAND audio_out_queue_tests)
     if(WIN32)
         # FIX-RT-081: handle-free mutexes (exclusion, recursion, timeouts, no handles left behind).
         add_test_executable(address_mutex_tests tests/AddressMutex.cpp
