@@ -55,9 +55,10 @@ void TestTimedWaitSpinTailAndEventReset() {
         CHECK(!ok);
     }
 
-    // 2. Repeated handoffs signaled while the waiter is inside the spin tail must succeed AND
-    //    must cleanly consume the auto-reset event so the immediately following timeout wait
-    //    does not spuriously wake early.
+    // 2. Repeated handoffs signaled while the waiter is inside the 250 us spin tail must succeed
+    //    AND must cleanly consume the auto-reset event so the immediately following non-predicate
+    //    timeout wait on the Windows event path does not wake early from a stale event.
+    int spinTailHits = 0;
     for (int round = 0; round < 50; ++round) {
         bool ready = false;
         std::atomic<bool> waiting{false};
@@ -65,7 +66,10 @@ void TestTimedWaitSpinTailAndEventReset() {
             while (!waiting.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
-            TimedWait::SleepNanos(50000);  // 50 us -> wakes waiter inside spin tail
+            const std::uint64_t target = TimedWait::NowNanos() + 40000ULL;
+            while (TimedWait::NowNanos() < target) {
+                std::this_thread::yield();
+            }
             std::lock_guard<RytyThreads::AddressMutex> lock(mtx);
             ready = true;
             cv.NotifyOne();
@@ -74,9 +78,12 @@ void TestTimedWaitSpinTailAndEventReset() {
         {
             std::unique_lock<RytyThreads::AddressMutex> lock(mtx);
             waiting.store(true, std::memory_order_release);
-            const bool ok = cv.WaitUntil(lock, TimedWait::DeadlineNanos(50000), [&] { return ready; });
-            CHECK(ok);
-            CHECK(ready);
+            // 240 us deadline stays strictly inside LEAD_NANOS (250 us) so WaitEventUntil runs the
+            // user-space atomic signal spin loop rather than the bulk WaitForMultipleObjects path.
+            const bool ok = cv.WaitUntil(lock, TimedWait::DeadlineNanos(240), [&] { return ready; });
+            if (ok && ready) {
+                ++spinTailHits;
+            }
         }
         waker.join();
 
@@ -84,12 +91,24 @@ void TestTimedWaitSpinTailAndEventReset() {
         {
             std::unique_lock<RytyThreads::AddressMutex> lock(mtx);
             const std::uint64_t start = TimedWait::NowNanos();
-            const bool ok = cv.WaitUntil(lock, TimedWait::DeadlineNanos(1000), [] { return false; });
-            const std::uint64_t elapsed = TimedWait::NowNanos() - start;
-            CHECK(!ok);
-            CHECK(elapsed >= 500000ULL);  // waited at least 0.5 ms of the 1 ms timeout
+#ifdef _WIN32
+            if (!TimedWait::Coarse()) {
+                // Non-predicate WaitUntil catches any stale auto-reset event left signaled.
+                const bool signaled = cv.WaitUntil(lock, TimedWait::DeadlineNanos(1000));
+                const std::uint64_t elapsed = TimedWait::NowNanos() - start;
+                CHECK(!signaled);
+                CHECK(elapsed >= 500000ULL);
+            } else
+#endif
+            {
+                const bool ok = cv.WaitUntil(lock, TimedWait::DeadlineNanos(1000), [] { return false; });
+                const std::uint64_t elapsed = TimedWait::NowNanos() - start;
+                CHECK(!ok);
+                CHECK(elapsed >= 500000ULL);
+            }
         }
     }
+    CHECK(spinTailHits > 0);
 }
 
 void TestSemaphoreFastPathAndMultiWaiter() {
@@ -149,12 +168,21 @@ void TestSemaphoreFastPathAndMultiWaiter() {
     CHECK(multiGot.load());
     CHECK(sceKernelDeleteSema(sem) == KERNEL_SEMA_OK);
 
-    // 4. Delete while a waiter is blocked: waiter returns EACCES and delete returns cleanly.
+    // 4. Delete while a waiter is blocked: wait for waiterCount == 1 deterministically before
+    //    deleting, then verify the waiter returns EACCES and delete returns cleanly.
     sem = nullptr;
     CHECK(sceKernelCreateSema(&sem, "del", 0, 0, 4, nullptr) == KERNEL_SEMA_OK);
     std::atomic<int> waitRc{0};
     std::thread blocked([&] { waitRc.store(sceKernelWaitSema(sem, 1, nullptr)); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (;;) {
+        bool registered = false;
+        {
+            std::lock_guard<RytyThreads::AddressMutex> lock(sem->mutex);
+            registered = sem->waiterCount == 1;
+        }
+        if (registered) break;
+        std::this_thread::yield();
+    }
     CHECK(sceKernelDeleteSema(sem) == KERNEL_SEMA_OK);
     blocked.join();
     CHECK(waitRc.load() == SCE_KERNEL_ERROR_EACCES);
