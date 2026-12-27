@@ -2,6 +2,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "AjmInputView.hpp"
 #include "libatrac9.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -13,11 +14,11 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // The batch buffer and its job records are private to this library: the guest only reserves the
@@ -87,6 +88,9 @@ struct SidebandMultipleFrames {
 };
 
 struct Instance {
+    // PERF-RT-178: per-instance lock and reusable scratch buffers so software decoding never
+    // serializes unrelated instances or allocates vectors on every decode job.
+    std::mutex mutex;
     std::uint32_t codec = 0;
     std::uint64_t flags = 0;
     void* decoder = nullptr;
@@ -97,19 +101,25 @@ struct Instance {
     std::uint64_t totalDecodedSamples = 0;
     SidebandGaplessDecode gapless{};
     bool flagsReported = false;
+    std::vector<std::uint8_t> inputScratch;
+    std::vector<std::uint8_t> pcmScratch;
     AVCodecContext* mp3 = nullptr;
+    AVPacket* mp3Packet = nullptr;
+    AVFrame* mp3Frame = nullptr;
     std::uint32_t mp3Channels = 0;
     std::uint32_t mp3SampleRate = 0;
     std::uint32_t mp3Bitrate = 0;
 
     ~Instance() {
         if (decoder) Atrac9ReleaseHandle(decoder);
+        if (mp3Packet) av_packet_free(&mp3Packet);
+        if (mp3Frame) av_frame_free(&mp3Frame);
         if (mp3) avcodec_free_context(&mp3);
     }
 };
 
 std::mutex g_lock;
-std::map<std::uint32_t, std::unique_ptr<Instance>> g_instances;
+std::unordered_map<std::uint32_t, std::shared_ptr<Instance>> g_instances;
 std::atomic<std::uint32_t> g_nextContext{1};
 std::atomic<std::uint32_t> g_nextInstance{1};
 std::atomic<std::uint32_t> g_nextBatch{1};
@@ -179,9 +189,10 @@ void WriteResult(void* sideband, std::uint64_t size, std::int32_t result) {
     std::memcpy(sideband, &value, sizeof(value));
 }
 
-Instance* Find(std::uint32_t id) {
+std::shared_ptr<Instance> Find(std::uint32_t id) {
+    std::lock_guard lock(g_lock);
     const auto found = g_instances.find(id);
-    return found == g_instances.end() ? nullptr : found->second.get();
+    return found == g_instances.end() ? nullptr : found->second;
 }
 
 // Replaces the instance's decoder with a fresh one for its configuration, at a superframe boundary. The
@@ -234,15 +245,6 @@ bool consumedFirstRun(Instance& instance) {
     if (instance.flagsReported) return false;
     instance.flagsReported = true;
     return true;
-}
-
-std::vector<std::uint8_t> JoinInputs(const JobHeader& job, const AjmBuffer* inputs) {
-    std::vector<std::uint8_t> input;
-    for (std::uint32_t index = 0; index < job.inputCount; ++index) {
-        const auto* data = static_cast<const std::uint8_t*>(inputs[index].ptr);
-        input.insert(input.end(), data, data + inputs[index].size);
-    }
-    return input;
 }
 
 struct PcmOutputs {
@@ -317,15 +319,25 @@ void WriteRunSideband(const JobHeader& job, const Instance& instance, std::int32
 }
 
 void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {
-    const auto input = JoinInputs(job, inputs);
+    const AjmInputView input = AjmPrepareInput(inputs, job.inputCount, instance.inputScratch);
+    const auto channels = static_cast<std::size_t>(instance.info.channels);
+    const auto encoding = PcmEncoding(instance);
+    if (input.overflow) {
+        WriteRunSideband(job, instance, AJM_RESULT_INVALID_PARAMETER, 0, 0, 0,
+                         SidebandFormat{static_cast<std::uint32_t>(channels), ChannelMask(channels),
+                                        static_cast<std::uint32_t>(instance.info.samplingRate),
+                                        encoding, 0, 0});
+        return;
+    }
     PcmOutputs pcmOutputs(outputs, job.outputCount);
 
-    const auto channels = static_cast<std::size_t>(instance.info.channels);
     const auto frameSamples = static_cast<std::size_t>(instance.info.frameSamples);
-    const auto encoding = PcmEncoding(instance);
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
     const std::size_t frameBytes = frameSamples * channels * sampleBytes;
-    std::vector<std::uint8_t> pcm(frameBytes);
+    if (instance.pcmScratch.size() < frameBytes) {
+        instance.pcmScratch.resize(frameBytes);
+    }
+    auto* pcm = instance.pcmScratch.data();
     static const bool traceFlags = std::getenv("APS5_TRACE_AJM") != nullptr;
     if (traceFlags && instance.totalDecodedSamples == 0 && consumedFirstRun(instance)) std::fprintf(stderr, "[ajm] instance %u flags 0x%llx (encoding %u)\n", job.instance, static_cast<unsigned long long>(instance.flags), encoding);
 
@@ -343,10 +355,10 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     const auto superframeSize = static_cast<std::size_t>(instance.info.superframeSize);
     const auto framesInSuperframe = static_cast<std::uint32_t>(std::max(1, instance.info.framesInSuperframe));
     for (;;) {
-        if (instance.superframeRemaining == 0) consumed += RiffDataOffset(input.data() + consumed, input.size() - consumed);
+        if (instance.superframeRemaining == 0 && input.size > consumed) consumed += RiffDataOffset(input.data + consumed, input.size - consumed);
         const std::size_t needed = instance.superframeRemaining == 0 ? superframeSize : instance.superframeRemaining;
-        if (input.size() - consumed < needed) {
-            if (input.size() != consumed) result |= AJM_RESULT_PARTIAL_INPUT;
+        if (input.size - consumed < needed) {
+            if (input.size != consumed) result |= AJM_RESULT_PARTIAL_INPUT;
             break;
         }
         if (pcmOutputs.Room() < frameBytes) {
@@ -359,9 +371,9 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
         int used = 0;
         switch (encoding) {
-        case 0: decodeStatus = Atrac9Decode(instance.decoder, input.data() + consumed, reinterpret_cast<short*>(pcm.data()), &used, 0); break;
-        case 1: decodeStatus = Atrac9DecodeS32(instance.decoder, input.data() + consumed, reinterpret_cast<int*>(pcm.data()), &used, 0); break;
-        default: decodeStatus = Atrac9DecodeF32(instance.decoder, input.data() + consumed, reinterpret_cast<float*>(pcm.data()), &used, 0); break;
+        case 0: decodeStatus = Atrac9Decode(instance.decoder, input.data + consumed, reinterpret_cast<short*>(pcm), &used, 0); break;
+        case 1: decodeStatus = Atrac9DecodeS32(instance.decoder, input.data + consumed, reinterpret_cast<int*>(pcm), &used, 0); break;
+        default: decodeStatus = Atrac9DecodeF32(instance.decoder, input.data + consumed, reinterpret_cast<float*>(pcm), &used, 0); break;
         }
         if (decodeStatus != 0 || used <= 0 || static_cast<std::uint32_t>(used) > instance.superframeRemaining) {
             result |= AJM_RESULT_INVALID_DATA;
@@ -377,15 +389,15 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
         ++frames;
 
-        EmitFrame(instance, pcmOutputs, pcm.data(), frameSamples, channels, sampleBytes);
+        EmitFrame(instance, pcmOutputs, pcm, frameSamples, channels, sampleBytes);
         if ((job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
 
     if (TraceEnabled()) {
         std::fprintf(stderr, "[ajm] instance %u run flags 0x%llx: %zu input bytes in %u buffers, %zu output bytes in %u buffers, sideband %llu bytes; superframe %d (%d frames), %d channels, %d samples/frame, %d Hz, config %02x %02x %02x %02x -> result 0x%x, decoder status 0x%x, %u frames, consumed %zu, produced %zu, total samples %llu, gapless total %u skip %u skipped %u, input",
-                     job.instance, static_cast<unsigned long long>(job.flags), input.size(), job.inputCount, pcmOutputs.capacity, job.outputCount, static_cast<unsigned long long>(job.sidebandSize), instance.info.superframeSize, instance.info.framesInSuperframe, instance.info.channels, instance.info.frameSamples, instance.info.samplingRate,
+                     job.instance, static_cast<unsigned long long>(job.flags), input.size, job.inputCount, pcmOutputs.capacity, job.outputCount, static_cast<unsigned long long>(job.sidebandSize), instance.info.superframeSize, instance.info.framesInSuperframe, instance.info.channels, instance.info.frameSamples, instance.info.samplingRate,
                      instance.info.configData[0], instance.info.configData[1], instance.info.configData[2], instance.info.configData[3], static_cast<unsigned>(result), static_cast<unsigned>(decodeStatus), frames, consumed, pcmOutputs.produced, static_cast<unsigned long long>(instance.totalDecodedSamples), instance.gapless.totalSamples, instance.gapless.skipSamples, instance.gapless.skippedSamples);
-        for (std::size_t i = 0; i < input.size() && i < 16; ++i) std::fprintf(stderr, " %02x", input[i]);
+        for (std::size_t i = 0; i < input.size && i < 16; ++i) std::fprintf(stderr, " %02x", input.data[i]);
         std::fprintf(stderr, "\n");
     }
     WriteRunSideband(job, instance, result, consumed, pcmOutputs.produced, frames, SidebandFormat{static_cast<std::uint32_t>(channels), ChannelMask(channels), static_cast<std::uint32_t>(instance.info.samplingRate), encoding, 0, 0});
@@ -426,29 +438,38 @@ void OpenMp3(Instance& instance) {
     if (instance.mp3) avcodec_free_context(&instance.mp3);
     instance.mp3 = codec ? avcodec_alloc_context3(codec) : nullptr;
     if (!instance.mp3 || avcodec_open2(instance.mp3, codec, nullptr) < 0) throw std::runtime_error("AJM: cannot open the FFmpeg MP3 decoder");
+    if (!instance.mp3Packet) instance.mp3Packet = av_packet_alloc();
+    if (!instance.mp3Frame) instance.mp3Frame = av_frame_alloc();
+    if (!instance.mp3Packet || !instance.mp3Frame) throw std::bad_alloc();
 }
 
 void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {
-    const auto input = JoinInputs(job, inputs);
-    PcmOutputs pcmOutputs(outputs, job.outputCount);
+    // Keep AV_INPUT_BUFFER_PADDING_SIZE zeroed tail bytes for FFmpeg's bitstream reader.
+    const AjmInputView input = AjmPrepareInput(inputs, job.inputCount, instance.inputScratch, AV_INPUT_BUFFER_PADDING_SIZE);
     const auto encoding = PcmEncoding(instance);
+    if (input.overflow) {
+        WriteRunSideband(job, instance, AJM_RESULT_INVALID_PARAMETER, 0, 0, 0,
+                         SidebandFormat{instance.mp3Channels, ChannelMask(instance.mp3Channels),
+                                        instance.mp3SampleRate, encoding, instance.mp3Bitrate, 0});
+        return;
+    }
+    PcmOutputs pcmOutputs(outputs, job.outputCount);
     if (encoding > 2) throw std::runtime_error("AJM MP3: PCM encoding " + std::to_string(encoding) + " is not implemented");
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
-    std::unique_ptr<AVPacket, void (*)(AVPacket*)> packet(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
-    std::unique_ptr<AVFrame, void (*)(AVFrame*)> decoded(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
-    if (!packet || !decoded) throw std::bad_alloc();
-    std::vector<std::uint8_t> pcm;
+    AVPacket* packet = instance.mp3Packet;
+    AVFrame* decoded = instance.mp3Frame;
+    auto& pcm = instance.pcmScratch;
 
     std::int32_t result = 0;
     std::size_t consumed = 0;
     std::uint32_t frames = 0;
-    while (consumed < input.size()) {
+    while (consumed < input.size) {
         Mp3Frame frame{};
-        if (!ParseMp3Frame(input.data() + consumed, input.size() - consumed, frame)) {
+        if (!ParseMp3Frame(input.data + consumed, input.size - consumed, frame)) {
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
-        if (input.size() - consumed < frame.bytes) {
+        if (input.size - consumed < frame.bytes) {
             result |= AJM_RESULT_PARTIAL_INPUT;
             break;
         }
@@ -456,9 +477,10 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             if (frames == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
         }
-        packet->data = const_cast<std::uint8_t*>(input.data() + consumed);
+        av_packet_unref(packet);
+        packet->data = const_cast<std::uint8_t*>(input.data + consumed);
         packet->size = static_cast<int>(frame.bytes);
-        if (avcodec_send_packet(instance.mp3, packet.get()) < 0) {
+        if (avcodec_send_packet(instance.mp3, packet) < 0) {
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
@@ -468,12 +490,13 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         instance.mp3SampleRate = frame.sampleRate;
         instance.mp3Bitrate = frame.bitrate;
         int status = 0;
-        while ((status = avcodec_receive_frame(instance.mp3, decoded.get())) == 0) {
+        while ((status = avcodec_receive_frame(instance.mp3, decoded)) == 0) {
             const auto format = static_cast<AVSampleFormat>(decoded->format);
             if (format != AV_SAMPLE_FMT_FLTP && format != AV_SAMPLE_FMT_S16P) throw std::runtime_error("AJM MP3: FFmpeg sample format " + std::to_string(decoded->format) + " is not converted");
             const auto channels = static_cast<std::size_t>(decoded->ch_layout.nb_channels);
             const auto samples = static_cast<std::size_t>(decoded->nb_samples);
-            pcm.resize(samples * channels * sampleBytes);
+            const std::size_t neededPcm = samples * channels * sampleBytes;
+            if (pcm.size() < neededPcm) pcm.resize(neededPcm);
             for (std::size_t sample = 0; sample < samples; ++sample) {
                 for (std::size_t channel = 0; channel < channels; ++channel) {
                     const float value = format == AV_SAMPLE_FMT_FLTP ? reinterpret_cast<const float*>(decoded->extended_data[channel])[sample]
@@ -491,7 +514,7 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
                 }
             }
             EmitFrame(instance, pcmOutputs, pcm.data(), samples, channels, sampleBytes);
-            av_frame_unref(decoded.get());
+            av_frame_unref(decoded);
         }
         if (status != AVERROR(EAGAIN)) {
             result |= AJM_RESULT_INVALID_DATA;
@@ -499,9 +522,10 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
         if ((job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
-    if (consumed == input.size() && frames == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
+    av_packet_unref(packet);
+    if (consumed == input.size && frames == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
 
-    AJM_TRACE("[ajm] instance %u mp3 run flags 0x%llx: %zu input bytes, %zu output bytes -> result 0x%x, %u frames, consumed %zu, produced %zu, %u channels, %u Hz, %u bps, total samples %llu\n", job.instance, static_cast<unsigned long long>(job.flags), input.size(), pcmOutputs.capacity, static_cast<unsigned>(result), frames, consumed, pcmOutputs.produced,
+    AJM_TRACE("[ajm] instance %u mp3 run flags 0x%llx: %zu input bytes, %zu output bytes -> result 0x%x, %u frames, consumed %zu, produced %zu, %u channels, %u Hz, %u bps, total samples %llu\n", job.instance, static_cast<unsigned long long>(job.flags), input.size, pcmOutputs.capacity, static_cast<unsigned>(result), frames, consumed, pcmOutputs.produced,
               instance.mp3Channels, instance.mp3SampleRate, instance.mp3Bitrate, static_cast<unsigned long long>(instance.totalDecodedSamples));
     WriteRunSideband(job, instance, result, consumed, pcmOutputs.produced, frames, SidebandFormat{instance.mp3Channels, ChannelMask(instance.mp3Channels), instance.mp3SampleRate, encoding, instance.mp3Bitrate, 0});
 }
@@ -511,13 +535,13 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
         if (job.sideband && job.sidebandSize) std::memset(job.sideband, 0, std::min<std::uint64_t>(job.sidebandSize, 24));
         return;
     }
-    std::lock_guard lock(g_lock);
-    auto* instance = Find(job.instance);
+    auto instance = Find(job.instance);
     if (!instance) {
         AJM_TRACE("[ajm] job kind %u on unknown instance %u\n", static_cast<unsigned>(job.kind), job.instance);
         WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
         return;
     }
+    std::lock_guard lock(instance->mutex);
     switch (job.kind) {
     case JobKind::Initialize: {
         const std::int32_t result = InitializeInstance(*instance, job.parameters, job.parameterSize);
@@ -607,7 +631,7 @@ int APS5_VABI sceAjmMemoryUnregister(uint32_t context, void* ptr) {
 int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
     (void)context;
     if (!instance) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    auto created = std::make_unique<Instance>();
+    auto created = std::make_shared<Instance>();
     created->codec = codec;
     created->flags = flags;
     if (codec == CODEC_MP3) {

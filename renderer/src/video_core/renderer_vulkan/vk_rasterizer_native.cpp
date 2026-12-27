@@ -1219,10 +1219,7 @@ void NativeRenderer::SpliceStream(Stream& s, u64 tick) {
     s.chunks.clear();
     s.chunk_used = 0;
     LeaveBindPart(s, tick);
-    for (auto& snapshot : s.pooled_snapshots) { // PERF-GT7-007
-        if (!snapshot_pool.Retire(snapshot, tick)) s.keep.push_back(std::move(snapshot));
-    }
-    s.pooled_snapshots.clear();
+    RetireStreamPools(s, tick);
     s.keep.clear();
     s.gathers.clear(); // PERF-GTS-365: they went with the list
     s.gather_max = 0;

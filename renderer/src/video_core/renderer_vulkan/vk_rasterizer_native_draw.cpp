@@ -6373,14 +6373,31 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
             // Cap the allocation; on failure the shader sees its ordinary all-ones mask.
             if (const auto layout = TessLdsScratchLayout(regs.num_indices, instances, cp, vertex_bytes,
                                                          pipeline->LdsGroupPatches(), pipeline->LdsEmulation())) {
-                auto scratch = device->CreateBuffer({.size = layout->size,
-                    .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageDeviceAddress | Native::Rhi::BufferUsageTransferDst,
-                    .memory = Native::Rhi::MemoryKind::DeviceLocal, .name = "hull LDS scratch"});
+                const u64 pooled_size = Native::PoolSizeClass(layout->size, 4_KB, hull_lds_pool.Limit);
+                const u64 alloc_size = pooled_size ? pooled_size : layout->size;
+                std::unique_ptr<Native::Rhi::Buffer> scratch;
+                if (pooled_size) {
+                    scratch = hull_lds_pool.Take(pooled_size, r.scheduler.GetWorkSemaphore()->KnownGpuTick());
+                }
+                if (!scratch) {
+                    const Native::Rhi::BufferDesc desc{.size = alloc_size,
+                        .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageDeviceAddress | Native::Rhi::BufferUsageTransferDst,
+                        .memory = Native::Rhi::MemoryKind::DeviceLocal, .name = "hull LDS scratch"};
+                    scratch = device->CreateBuffer(desc);
+                    if (!scratch) {
+                        TrimCompletedScratchPools();
+                        scratch = device->CreateBuffer(desc);
+                    }
+                }
                 if (scratch && scratch->GpuAddress() && (scratch->GpuAddress() & 3u) == 0 &&
                     u32(scratch->GpuAddress() >> 32) != ~0u) {
                     const u64 address = scratch->GpuAddress();
                     const auto* scratch_buffer = scratch.get();
-                    s.keep.push_back(std::move(scratch));
+                    if (pooled_size) {
+                        s.pooled_hull_lds.push_back(std::move(scratch));
+                    } else {
+                        s.keep.push_back(std::move(scratch));
+                    }
                     bool deferred = false;
                     if (lds_batch_candidate) {
                         try {
