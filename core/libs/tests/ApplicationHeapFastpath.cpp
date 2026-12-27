@@ -28,7 +28,7 @@ void Expect(bool cond, const char* expr, int line) {
 
 std::atomic<std::uint64_t> g_allocCalls{0};
 std::atomic<std::uint64_t> g_freeCalls{0};
-std::atomic<std::uint64_t> g_realignFallbackCalls{0};
+std::atomic<std::uint64_t> g_realignCalls{0};
 
 void* APS5_VABI TestAlloc(std::size_t bytes) {
     g_allocCalls.fetch_add(1, std::memory_order_relaxed);
@@ -60,6 +60,12 @@ void* APS5_VABI TestAlign(std::size_t alignment, std::size_t bytes) {
     return reinterpret_cast<void*>(aligned);
 }
 
+void* APS5_VABI TestRealign(void* ptr, std::size_t bytes, std::size_t alignment) {
+    g_realignCalls.fetch_add(1, std::memory_order_relaxed);
+    (void)ptr;
+    return TestAlign(alignment, bytes);
+}
+
 int APS5_VABI TestPosixAlign(void** out, std::size_t alignment, std::size_t bytes) {
     void* p = TestAlign(alignment, bytes);
     if (!p) return 12;
@@ -74,11 +80,7 @@ void* GuestHeapAllocate_nid_postfix(std::size_t bytes) { return std::malloc(byte
 void GuestHeapFree_nid_postfix(void* ptr) { std::free(ptr); }
 void* GuestHeapReallocate_nid_postfix(void* ptr, std::size_t bytes) { return std::realloc(ptr, bytes == 0 ? 1 : bytes); }
 void* GuestHeapAlign_nid_postfix(std::size_t alignment, std::size_t bytes) { return TestAlign(alignment, bytes); }
-void* GuestHeapRealign_nid_postfix(void* ptr, std::size_t bytes, std::size_t alignment) {
-    g_realignFallbackCalls.fetch_add(1, std::memory_order_relaxed);
-    (void)ptr;
-    return TestAlign(alignment, bytes);
-}
+void* GuestHeapRealign_nid_postfix(void* ptr, std::size_t bytes, std::size_t alignment) { return TestRealign(ptr, bytes, alignment); }
 }  // namespace GuestHeap
 
 int main() {
@@ -97,9 +99,19 @@ int main() {
     api[2] = reinterpret_cast<void*>(&TestCalloc);
     api[3] = reinterpret_cast<void*>(&TestRealloc);
     api[4] = reinterpret_cast<void*>(&TestAlign);
-    api[5] = nullptr;  // Exercise defaultRealign fallback when slot 5 is null.
+    api[5] = nullptr;
     api[6] = reinterpret_cast<void*>(&TestPosixAlign);
 
+    // Incomplete custom table (missing slot 5) must throw std::invalid_argument.
+    bool threwOnIncomplete = false;
+    try {
+        ApplicationHeapRegister_nid_no_patch(api.data());
+    } catch (const std::invalid_argument&) {
+        threwOnIncomplete = true;
+    }
+    CHECK(threwOnIncomplete);
+
+    api[5] = reinterpret_cast<void*>(&TestRealign);
     ApplicationHeapRegister_nid_no_patch(api.data());
     // Idempotent re-registration with identical table must succeed without mutating heapApi.
     ApplicationHeapRegister_nid_no_patch(api.data());
@@ -135,11 +147,11 @@ int main() {
     CHECK(g_allocCalls.load() == static_cast<std::uint64_t>(kThreads) * kIters * 3);
     CHECK(g_freeCalls.load() == static_cast<std::uint64_t>(kThreads) * kIters * 2);
 
-    // Exercise defaultRealign fallback when slot 5 is null on the lock-free fast path.
+    // Exercise custom realign on the lock-free fast path.
     void* realigned = ApplicationHeapRealign_nid_no_patch(nullptr, 64, 64);
     CHECK(realigned != nullptr);
     CHECK((reinterpret_cast<std::uintptr_t>(realigned) % 64) == 0);
-    CHECK(g_realignFallbackCalls.load() == 1);
+    CHECK(g_realignCalls.load() == 1);
     std::free(reinterpret_cast<void**>(realigned)[-1]);
 
     if (failures != 0) {
