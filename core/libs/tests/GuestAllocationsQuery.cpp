@@ -95,7 +95,9 @@ void TestSplitAndHoleAllocations() {
     {
         GuestAllocations::Mutation m;
         m.RequireUnpinned(reinterpret_cast<void*>(base), total);
-        m.Unmap(reinterpret_cast<void*>(base), total,
+        m.Unmap(reinterpret_cast<void*>(base), 0x10000,
+                [](const void*, std::size_t, const void*, bool) {});
+        m.Unmap(reinterpret_cast<void*>(base + 0x20000), 0x10000,
                 [](const void*, std::size_t, const void*, bool) {});
     }
 }
