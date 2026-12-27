@@ -39,6 +39,7 @@ static std::mutex change_layers_mutex{};
 static std::condition_variable layers_render_cv{};
 static ImGui::Layer* drawing_layer = nullptr;
 static std::thread::id render_thread_id{};
+static bool redraw_pending = false;
 
 static ImGuiID dock_id;
 static std::atomic<std::uint32_t> force_gamepad_input_capture_count{0};
@@ -243,6 +244,7 @@ ImGuiID NewFrame(bool is_reusing_frame) {
         }
         active_layers = layers;
         render_thread_id = std::this_thread::get_id();
+        redraw_pending = false;
     }
 
     struct RenderThreadGuard {
@@ -332,7 +334,8 @@ void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
 
 bool MustKeepDrawing() {
     std::scoped_lock lock{change_layers_mutex};
-    return std::ranges::any_of(layers, [](Layer* layer) { return layer->ShouldKeepDrawing(); }) ||
+    return redraw_pending ||
+           std::ranges::any_of(layers, [](Layer* layer) { return layer->ShouldKeepDrawing(); }) ||
            change_layers.size() > 1;
 }
 
@@ -346,7 +349,11 @@ void Layer::AddLayer(Layer* layer) {
 void Layer::RemoveLayer(Layer* layer) {
     std::unique_lock lock{change_layers_mutex};
     std::erase_if(change_layers, [layer](const auto& entry) { return entry.second == layer; });
-    std::erase(layers, layer);
+    if (std::erase(layers, layer) > 0) {
+        // Request one cleanup frame so closed dialogs clear even when the game is idle,
+        // including when a layer removes itself during Draw() after submitting widgets.
+        redraw_pending = true;
+    }
     // Block external callers until any in-flight Draw() of this layer on the presenter thread
     // returns, so destroying the layer immediately after RemoveLayer cannot cause a use-after-free.
     if (drawing_layer == layer && render_thread_id != std::this_thread::get_id()) {
