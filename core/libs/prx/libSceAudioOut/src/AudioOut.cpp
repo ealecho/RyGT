@@ -198,6 +198,7 @@ static bool updatePadCard(Port& port) {
     if (port.pad.device != 0 && SDL_GetAudioDeviceStatus(port.pad.device) == SDL_AUDIO_STOPPED) {
         std::fprintf(stderr, "[audioout] the controller's sound card went away: its speaker's sounds play in the main output\n");
         closePadCard(port);
+        port.drc.Reset();
         port.nextPadProbe = now + PAD_PROBE_INTERVAL_US;
     }
     if (port.pad.device == 0 && now >= port.nextPadProbe && ensureSdlAudio()) {
@@ -205,6 +206,7 @@ static bool updatePadCard(Port& port) {
         port.pad = OpenPadSoundCard(PAD_DEVICE_SAMPLES);
         if (port.pad.device != 0) {
             if (port.device != 0) SDL_ClearQueuedAudio(port.device);
+            port.drc.Reset();
             std::fprintf(stderr, "[audioout] FEAT-RT-174 the controller speaker's sounds play on '%s'\n", port.pad.name.c_str());
         }
     }

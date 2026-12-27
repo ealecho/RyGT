@@ -35,6 +35,8 @@ struct AudioOutDrcOutput {
 class AudioOutDrc {
 public:
     static constexpr std::uint32_t kMaxChannels = 8;
+    // Cap per-port resampler scratch memory (256 KB covers up to 8ch F32 @ 2048 frames * 1.35x).
+    static constexpr std::size_t kMaxOutputBytes = 256u * 1024u;
     // Maximum output length multiplier is 1.0 + kMaxStretch = 1.35x (absorbs dips down to ~44.4 fps).
     static constexpr double kMaxStretch = 0.35;
     static constexpr double kLowWaterFill = 0.65;
@@ -85,6 +87,13 @@ public:
         if (inFrames < 2) {
             return {inData, inBytes, false};
         }
+        const std::uint64_t maxOutFrames64 =
+            static_cast<std::uint64_t>(std::ceil(static_cast<double>(inFrames) * (1.0 + kMaxStretch))) + 4ULL;
+        if (maxOutFrames64 > kMaxOutputBytes / frameBytes) {
+            Reset();
+            return {inData, inBytes, false};
+        }
+        const std::uint32_t maxOutFrames = static_cast<std::uint32_t>(maxOutFrames64);
 
         const double fill = std::clamp(
             static_cast<double>(queuedBytes) / static_cast<double>(targetQueuedBytes),
@@ -166,8 +175,6 @@ public:
             m_resampling = true;
         }
 
-        const std::uint32_t maxOutFrames =
-            static_cast<std::uint32_t>(std::ceil(static_cast<double>(inFrames) * (1.0 + kMaxStretch))) + 4u;
         EnsureBuffer(static_cast<std::size_t>(maxOutFrames) * frameBytes);
 
         std::uint32_t outFrames = 0;

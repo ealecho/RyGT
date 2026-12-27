@@ -191,6 +191,14 @@ void TestS16AndInvalidInputs() {
     const AudioOutDrcOutput badCh = drc.Process(
         s16.data(), blockBytesS16, AudioOutDrcFormat::S16, 12, 0, targetS16);
     CHECK(badCh.data == s16.data() && badCh.bytes == blockBytesS16 && !badCh.stretched);
+
+    // Oversized block exceeding kMaxOutputBytes must bypass DRC and reset state cleanly.
+    std::vector<float> huge(80000, 0.25f);
+    const std::uint32_t hugeBytes = static_cast<std::uint32_t>(huge.size() * sizeof(float));
+    const AudioOutDrcOutput hugeOut = drc.Process(
+        huge.data(), hugeBytes, AudioOutDrcFormat::F32, kChannels, 0, hugeBytes);
+    CHECK(hugeOut.data == huge.data() && hugeOut.bytes == hugeBytes && !hugeOut.stretched);
+    CHECK(drc.CurrentStretch() == 0.0 && !drc.IsResampling());
 }
 
 }  // namespace
