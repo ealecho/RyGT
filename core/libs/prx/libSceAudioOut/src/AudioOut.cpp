@@ -14,6 +14,7 @@
 #include "SDL.h"
 #include "SceTypes.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "AudioOutDrc.hpp"
 #include "PadSoundCard.hpp"
 
 static constexpr int PORT_TYPE_MAIN = 0;
@@ -104,6 +105,7 @@ struct Port {
     std::uint64_t nextPadProbe = 0;
     std::uint64_t nextPadRoute = 0;
     std::vector<float> padFrames;
+    AudioOutDrc drc;
 };
 
 static std::mutex g_mutex;
@@ -138,6 +140,7 @@ static bool openDevice(Port& port) {
         return false;
     }
     port.spec = obtained;
+    port.drc.Reset();
     SDL_PauseAudioDevice(port.device, 0);
     return true;
 }
@@ -149,6 +152,23 @@ static void closeDevice(Port& port) {
     }
     port.device = 0;
     port.spec = {};
+    port.drc.Reset();
+}
+
+// FIX-RT-184: Dynamic Rate Control smooths frame-paced audio dips below 60 fps.
+// Enabled by default; set RYGT_AUDIO_DRC=0 to force raw fixed-rate queueing.
+static bool audioDrcEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RYGT_AUDIO_DRC");
+        return value == nullptr || value[0] != '0' || value[1] != '\0';
+    }();
+    return enabled;
+}
+
+static AudioOutDrcFormat drcFormatForSdl(SDL_AudioFormat fmt) {
+    if (fmt == AUDIO_F32SYS) return AudioOutDrcFormat::F32;
+    if (fmt == AUDIO_S16SYS) return AudioOutDrcFormat::S16;
+    return AudioOutDrcFormat::Unsupported;
 }
 
 // RYGT_PAD_SPEAKER: 0 leaves the controller speaker's sounds in the main output, otherwise their
@@ -316,6 +336,7 @@ static void queueAudio(Port& port, const void* data) {
         while (SDL_GetQueuedAudioSize(port.device) > 0) {
             if (sceKernelGetProcessTime() - waitStart > DRAIN_TIMEOUT_US) {
                 SDL_ClearQueuedAudio(port.device);
+                port.drc.Reset();
                 break;
             }
             struct timespec req{};
@@ -323,6 +344,7 @@ static void queueAudio(Port& port, const void* data) {
             req.tv_nsec = static_cast<long>(DRAIN_SLEEP_US * 1000ULL);
             nanosleep(&req, nullptr);
         }
+        port.drc.Reset();
         return;
     }
 
@@ -369,12 +391,26 @@ static void queueAudio(Port& port, const void* data) {
     while (SDL_GetQueuedAudioSize(port.device) > minQueued) {
         if (sceKernelGetProcessTime() - waitStart > DRAIN_TIMEOUT_US) {
             SDL_ClearQueuedAudio(port.device);
+            port.drc.Reset();
             break;
         }
         struct timespec req{};
         req.tv_sec = 0;
         req.tv_nsec = static_cast<long>(DRAIN_SLEEP_US * 1000ULL);
         nanosleep(&req, nullptr);
+    }
+
+    if (audioDrcEnabled()) {
+        const std::uint32_t queuedBeforePush = SDL_GetQueuedAudioSize(port.device);
+        const AudioOutDrcOutput drcOut = port.drc.Process(
+            queueData,
+            queueSize,
+            drcFormatForSdl(port.spec.format),
+            static_cast<std::uint32_t>(port.spec.channels),
+            queuedBeforePush,
+            minQueued);
+        queueData = drcOut.data;
+        queueSize = drcOut.bytes;
     }
 
     if (SDL_QueueAudio(port.device, queueData, queueSize) < 0) {

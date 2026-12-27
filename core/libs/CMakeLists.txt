@@ -190,6 +190,10 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # FIX-RT-184: Dynamic Rate Control passthrough, underrun prevention, and phase continuity.
+    add_test_executable(audio_out_drc_tests tests/AudioOutDrc.cpp)
+    target_include_directories(audio_out_drc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME audio_out_drc COMMAND audio_out_drc_tests)
     if(WIN32)
         # FIX-RT-081: handle-free mutexes (exclusion, recursion, timeouts, no handles left behind).
         add_test_executable(address_mutex_tests tests/AddressMutex.cpp
