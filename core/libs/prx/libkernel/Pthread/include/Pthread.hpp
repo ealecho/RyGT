@@ -43,8 +43,18 @@ struct PthreadRwlockattrPrivate {
 };
 
 struct PthreadRwlockPrivate {
+#ifdef _WIN32
+    // PERF-RT-183: Windows SRWLOCK (pointer-sized, zero kernel handles) + fast TEB owner ID.
+    // _timedMutex / _timedCv are only touched when timed readers/writers actually contend.
+    void* _srw = nullptr;
+    std::atomic<std::uint64_t> _writer{0};
+    std::atomic<std::uint32_t> _timedWaiters{0};
+    std::mutex _timedMutex;
+    TimedWait::Condition _timedCv;
+#else
     std::shared_timed_mutex _lock;
     std::atomic<std::thread::id> _writer;
+#endif
 };
 
 struct PthreadCondattrPrivate {

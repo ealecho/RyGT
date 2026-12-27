@@ -4,7 +4,18 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <intrin.h>
+#endif
 
 static constexpr int SCE_OK = 0;
 static constexpr int SCE_KERNEL_ERROR_ENOMEM = 0x8002000C;
@@ -17,9 +28,61 @@ static PthreadRwlockPrivate* RequireRwlock(PthreadRwlock* rwlock, const char* fu
     return *rwlock;
 }
 
+#ifdef _WIN32
+static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must match pointer storage");
+static_assert(alignof(SRWLOCK) <= alignof(void*), "SRWLOCK alignment must fit pointer storage");
+
+static SRWLOCK* Srw(PthreadRwlockPrivate* lock) noexcept {
+    return reinterpret_cast<SRWLOCK*>(&lock->_srw);
+}
+
+static std::uint64_t CurrentRwlockOwnerId() noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    return static_cast<std::uint64_t>(__readgsdword(0x48));
+#else
+    return static_cast<std::uint64_t>(GetCurrentThreadId());
+#endif
+}
+
+static bool OwnsWrite(const PthreadRwlockPrivate* lock) noexcept {
+    return lock->_writer.load(std::memory_order_acquire) == CurrentRwlockOwnerId();
+}
+
+template <typename TryAcquireFn>
+static bool TimedAcquireSrw(PthreadRwlockPrivate* lock, KernelUseconds usec, TryAcquireFn tryAcquire) {
+    if (tryAcquire()) return true;
+    if (usec == 0) return false;
+    const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
+    lock->_timedWaiters.fetch_add(1, std::memory_order_acq_rel);
+    bool acquired = false;
+    {
+        std::unique_lock guard(lock->_timedMutex);
+        for (;;) {
+            if (tryAcquire()) {
+                acquired = true;
+                break;
+            }
+            const std::uint64_t now = TimedWait::NowNanos();
+            if (now >= deadline) {
+                acquired = tryAcquire();
+                break;
+            }
+            // Cap each wait slice at 250 us so the narrow window where an unlocker observed
+            // _timedWaiters == 0 right before fetch_add(1) still wakes promptly without adding
+            // any post-release access (or UAF risk) to the hot Unlock path.
+            constexpr std::uint64_t kMaxWaitSliceNs = 250000ULL;
+            const std::uint64_t stepDeadline = (deadline - now > kMaxWaitSliceNs) ? (now + kMaxWaitSliceNs) : deadline;
+            lock->_timedCv.WaitUntil(guard, stepDeadline);
+        }
+    }
+    lock->_timedWaiters.fetch_sub(1, std::memory_order_release);
+    return acquired;
+}
+#else
 static bool OwnsWrite(const PthreadRwlockPrivate* lock) {
     return lock->_writer.load(std::memory_order_acquire) == std::this_thread::get_id();
 }
+#endif
 
 extern "C" {
 
@@ -35,6 +98,9 @@ int APS5_VABI scePthreadRwlockInit(PthreadRwlock* rwlock, const PthreadRwlockatt
     if (!rwlock) throw std::runtime_error("scePthreadRwlockInit: null rwlock");
     auto* p = new (std::nothrow) PthreadRwlockPrivate();
     if (!p) return SCE_KERNEL_ERROR_ENOMEM;
+#ifdef _WIN32
+    InitializeSRWLock(Srw(p));
+#endif
     *rwlock = p;
     return SCE_OK;
 }
@@ -42,54 +108,98 @@ int APS5_VABI scePthreadRwlockInit(PthreadRwlock* rwlock, const PthreadRwlockatt
 int APS5_VABI scePthreadRwlockRdlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
+#ifdef _WIN32
+    AcquireSRWLockShared(Srw(lock));
+#else
     lock->_lock.lock_shared();
+#endif
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
+#ifdef _WIN32
+    return TryAcquireSRWLockShared(Srw(lock)) ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
+#else
     return lock->_lock.try_lock_shared() ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
+#endif
 }
 
 int APS5_VABI scePthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds usec) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
+#ifdef _WIN32
+    const bool locked = TimedAcquireSrw(lock, usec, [&] { return TryAcquireSRWLockShared(Srw(lock)) != 0; });
+#else
     const bool locked = TimedWait::AcquireUntil(TimedWait::DeadlineNanos(usec), [&] { return lock->_lock.try_lock_shared(); }, [&](std::uint64_t micros) { return lock->_lock.try_lock_shared_for(std::chrono::microseconds(micros)); });
+#endif
     return locked ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
 }
 
 int APS5_VABI scePthreadRwlockWrlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(Srw(lock));
+    lock->_writer.store(CurrentRwlockOwnerId(), std::memory_order_release);
+#else
     lock->_lock.lock();
     lock->_writer.store(std::this_thread::get_id(), std::memory_order_release);
+#endif
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
+#ifdef _WIN32
+    if (!TryAcquireSRWLockExclusive(Srw(lock))) return SCE_KERNEL_ERROR_EBUSY;
+    lock->_writer.store(CurrentRwlockOwnerId(), std::memory_order_release);
+#else
     if (!lock->_lock.try_lock()) return SCE_KERNEL_ERROR_EBUSY;
     lock->_writer.store(std::this_thread::get_id(), std::memory_order_release);
+#endif
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds usec) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
+#ifdef _WIN32
+    const bool locked = TimedAcquireSrw(lock, usec, [&] { return TryAcquireSRWLockExclusive(Srw(lock)) != 0; });
+    if (!locked) return SCE_KERNEL_ERROR_ETIMEDOUT;
+    lock->_writer.store(CurrentRwlockOwnerId(), std::memory_order_release);
+#else
     const bool locked = TimedWait::AcquireUntil(TimedWait::DeadlineNanos(usec), [&] { return lock->_lock.try_lock(); }, [&](std::uint64_t micros) { return lock->_lock.try_lock_for(std::chrono::microseconds(micros)); });
     if (!locked) return SCE_KERNEL_ERROR_ETIMEDOUT;
     lock->_writer.store(std::this_thread::get_id(), std::memory_order_release);
+#endif
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadRwlockUnlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
+#ifdef _WIN32
+    const bool wasWriter = OwnsWrite(lock);
+    if (wasWriter) {
+        lock->_writer.store(0, std::memory_order_release);
+    }
+    if (lock->_timedWaiters.load(std::memory_order_acquire) != 0) {
+        std::lock_guard guard(lock->_timedMutex);
+        if (wasWriter) ReleaseSRWLockExclusive(Srw(lock));
+        else ReleaseSRWLockShared(Srw(lock));
+        lock->_timedCv.NotifyAll();
+    } else {
+        if (wasWriter) ReleaseSRWLockExclusive(Srw(lock));
+        else ReleaseSRWLockShared(Srw(lock));
+    }
+#else
     if (OwnsWrite(lock)) {
         lock->_writer.store(std::thread::id{}, std::memory_order_release);
         lock->_lock.unlock();
     } else {
         lock->_lock.unlock_shared();
     }
+#endif
     return SCE_OK;
 }
 

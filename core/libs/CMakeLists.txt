@@ -197,6 +197,14 @@ if(BUILD_TESTING)
         target_include_directories(address_mutex_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         add_test(NAME address_mutex COMMAND address_mutex_tests)
         set_tests_properties(address_mutex PROPERTIES TIMEOUT 60)
+        # PERF-RT-183: lock-free TSD key validation and SRWLOCK-backed pthread rwlocks.
+        add_test_executable(kernel_sync_round2_tests tests/KernelSyncRound2.cpp
+                            prx/libkernel/Pthread/src/Tsd.cpp
+                            prx/libkernel/Pthread/src/Rwlock.cpp
+                            prx/libkernel/Time/TimedWait.cpp)
+        target_include_directories(kernel_sync_round2_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        add_test(NAME kernel_sync_round2 COMMAND kernel_sync_round2_tests)
+        set_tests_properties(kernel_sync_round2 PROPERTIES TIMEOUT 30)
     endif()
 endif()
 

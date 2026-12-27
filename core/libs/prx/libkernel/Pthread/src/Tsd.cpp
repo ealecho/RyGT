@@ -1,6 +1,7 @@
 #include "../include/Pthread.hpp"
 #include "prx/libc/include/General.hpp"
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <stdexcept>
 
@@ -13,7 +14,8 @@ static constexpr int DESTRUCTOR_ITERATIONS = 4;
 using GuestKeyDestructor = void (APS5_VABI*)(void*);
 
 struct KeySlot {
-    bool used = false;
+    // PERF-RT-183: atomic occupancy flag lets scePthreadSetspecific validate keys without locking g_keyLock.
+    std::atomic<bool> used{false};
     GuestKeyDestructor destructor = nullptr;
 };
 
@@ -32,7 +34,7 @@ struct ThreadValues {
                 GuestKeyDestructor destructor;
                 {
                     std::lock_guard lock(g_keyLock);
-                    destructor = g_keys[key].used ? g_keys[key].destructor : nullptr;
+                    destructor = g_keys[key].used.load(std::memory_order_relaxed) ? g_keys[key].destructor : nullptr;
                 }
                 values[key] = nullptr;
                 if (destructor) {
@@ -49,8 +51,7 @@ static thread_local ThreadValues g_values;
 
 static bool IsValidKey(PthreadKey key) {
     if (key < 0 || key >= MAX_KEYS) return false;
-    std::lock_guard lock(g_keyLock);
-    return g_keys[key].used;
+    return g_keys[key].used.load(std::memory_order_acquire);
 }
 
 extern "C" {
@@ -59,8 +60,9 @@ int APS5_VABI scePthreadKeyCreate(PthreadKey* key, pthread_key_destructor_func_t
     if (!key) throw std::runtime_error("scePthreadKeyCreate: null key");
     std::lock_guard lock(g_keyLock);
     for (int index = 0; index < MAX_KEYS; ++index) {
-        if (!g_keys[index].used) {
-            g_keys[index] = {true, reinterpret_cast<GuestKeyDestructor>(destructor)};
+        if (!g_keys[index].used.load(std::memory_order_relaxed)) {
+            g_keys[index].destructor = reinterpret_cast<GuestKeyDestructor>(destructor);
+            g_keys[index].used.store(true, std::memory_order_release);
             *key = index;
             return SCE_OK;
         }
@@ -71,8 +73,9 @@ int APS5_VABI scePthreadKeyCreate(PthreadKey* key, pthread_key_destructor_func_t
 int APS5_VABI scePthreadKeyDelete(PthreadKey key) {
     if (key < 0 || key >= MAX_KEYS) return SCE_KERNEL_ERROR_EINVAL;
     std::lock_guard lock(g_keyLock);
-    if (!g_keys[key].used) return SCE_KERNEL_ERROR_EINVAL;
-    g_keys[key] = {};
+    if (!g_keys[key].used.load(std::memory_order_relaxed)) return SCE_KERNEL_ERROR_EINVAL;
+    g_keys[key].used.store(false, std::memory_order_release);
+    g_keys[key].destructor = nullptr;
     return SCE_OK;
 }
 
