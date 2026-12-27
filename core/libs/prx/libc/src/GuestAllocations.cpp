@@ -479,10 +479,78 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
 Lease GuestAllocationsAcquire_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     Lease result;
+    result.reserve(registry().ranges.size());
     for (const auto& [address, range] : registry().ranges) {
         if (range->readable && range->bytes != 0) result.push_back(range);
     }
     return result;
+}
+
+bool GuestAllocationsQuery_nid_postfix(std::uintptr_t address, bool findNext, Range* out) {
+    if (out == nullptr) return false;
+    std::lock_guard lock(registry().mutex);
+    const auto& ranges = registry().ranges;
+    if (ranges.empty()) return false;
+
+    const auto coversAllocation = [address](const Range& r) {
+        return r.readable && r.bytes != 0 &&
+               address >= r.allocationAddress &&
+               address < r.allocationAddress + r.allocationBytes;
+    };
+
+    const auto it = ranges.upper_bound(address);
+
+    // Check the preceding entry and any sibling sub-ranges of the same allocation (e.g. if an
+    // earlier sub-range was protected PROT_NONE while a sibling sub-range remains readable).
+    if (it != ranges.begin()) {
+        auto prev = std::prev(it);
+        const auto allocAddr = prev->second->allocationAddress;
+        const auto allocEnd = allocAddr + prev->second->allocationBytes;
+        if (address >= allocAddr && address < allocEnd) {
+            if (coversAllocation(*prev->second)) {
+                *out = *prev->second;
+                return true;
+            }
+            for (auto back = prev; back != ranges.begin();) {
+                --back;
+                if (back->second->allocationAddress != allocAddr) break;
+                if (coversAllocation(*back->second)) {
+                    *out = *back->second;
+                    return true;
+                }
+            }
+            for (auto fwd = it; fwd != ranges.end() && fwd->second->allocationAddress == allocAddr; ++fwd) {
+                if (coversAllocation(*fwd->second)) {
+                    *out = *fwd->second;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Also handle the case where `address` falls inside an unmapped hole before a remaining
+    // readable sub-range of the same allocation.
+    for (auto fwd = it; fwd != ranges.end(); ++fwd) {
+        const auto& r = *fwd->second;
+        if (r.allocationAddress > address) break;
+        if (coversAllocation(r)) {
+            *out = r;
+            return true;
+        }
+    }
+
+    if (!findNext) return false;
+
+    // Distinct allocations never overlap, so allocationAddress is monotonically non-decreasing
+    // with map key; the first readable entry with allocationAddress > address is the minimum.
+    for (auto fwd = it; fwd != ranges.end(); ++fwd) {
+        const auto& r = *fwd->second;
+        if (r.readable && r.bytes != 0 && r.allocationAddress > address) {
+            *out = r;
+            return true;
+        }
+    }
+    return false;
 }
 
 }
