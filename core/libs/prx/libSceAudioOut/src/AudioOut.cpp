@@ -24,6 +24,7 @@
 #include "SDL.h"
 #include "SceTypes.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "AudioOutDrc.hpp"
 #include "AudioOutQueue.hpp"
 #include "PadSoundCard.hpp"
 
@@ -139,6 +140,7 @@ struct Port {
     std::vector<float> padMix;
     std::vector<float> padFrames;
     std::vector<float> padSilence;
+    AudioOutDrc drc;
 };
 
 // FIX-RT-176: strict lock order g_openMutex -> g_ports[0..31].mutex (ascending) -> (g_sdlMutex | g_padRouteMutex)
@@ -187,6 +189,7 @@ static void resetPortState(Port& port) {
     std::vector<float>{}.swap(port.padMix);
     std::vector<float>{}.swap(port.padFrames);
     std::vector<float>{}.swap(port.padSilence);
+    port.drc.Reset();
 }
 
 static bool ensureSdlAudio() {
@@ -243,6 +246,7 @@ static bool openDevice(Port& port) {
     port.baseCvt = cvt;
     port.cvtNeeded = cvtResult > 0;
     port.silenceBuf.clear();
+    port.drc.Reset();
     const std::size_t preparedSize = static_cast<std::size_t>(port.samplesNum) *
         static_cast<std::size_t>(port.channels) * bytesPerSample(port.format);
     port.prepareBuf.reserve(preparedSize);
@@ -263,6 +267,23 @@ static void closeDevice(Port& port) {
     port.baseCvt = {};
     port.cvtNeeded = false;
     port.silenceBuf.clear();
+    port.drc.Reset();
+}
+
+// FIX-RT-184: Dynamic Rate Control smooths frame-paced audio dips below 60 fps.
+// Enabled by default; set RYGT_AUDIO_DRC=0 to force raw fixed-rate queueing.
+static bool audioDrcEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RYGT_AUDIO_DRC");
+        return value == nullptr || value[0] != '0' || value[1] != '\0';
+    }();
+    return enabled;
+}
+
+static AudioOutDrcFormat drcFormatForSdl(SDL_AudioFormat fmt) {
+    if (fmt == AUDIO_F32SYS) return AudioOutDrcFormat::F32;
+    if (fmt == AUDIO_S16SYS) return AudioOutDrcFormat::S16;
+    return AudioOutDrcFormat::Unsupported;
 }
 
 // FIX-RT-176: recover the main audio device if Windows/HDMI/Bluetooth stopped or disconnected it,
@@ -318,6 +339,7 @@ static bool updatePadCard(Port& port) {
     if (port.pad.device != 0 && SDL_GetAudioDeviceStatus(port.pad.device) == SDL_AUDIO_STOPPED) {
         std::fprintf(stderr, "[audioout] the controller's sound card went away: its speaker's sounds play in the main output\n");
         closePadCard(port);
+        port.drc.Reset();
         port.nextPadProbe = now + PAD_PROBE_INTERVAL_US;
     }
     if (port.pad.device == 0 && now >= port.nextPadProbe && ensureSdlAudio()) {
@@ -325,6 +347,7 @@ static bool updatePadCard(Port& port) {
         port.pad = OpenPadSoundCard(PAD_DEVICE_SAMPLES);
         if (port.pad.device != 0) {
             if (port.device != 0) SDL_ClearQueuedAudio(port.device);
+            port.drc.Reset();
             std::fprintf(stderr, "[audioout] FEAT-RT-174 the controller speaker's sounds play on '%s'\n", port.pad.name.c_str());
         }
     }
@@ -506,6 +529,7 @@ static void queueAudio(Port& port, const void* data, bool paceDevice) {
             }
             if (sceKernelGetProcessTime() - waitStart > DRAIN_TIMEOUT_US) {
                 SDL_ClearQueuedAudio(port.device);
+                port.drc.Reset();
                 break;
             }
             struct timespec req{};
@@ -513,6 +537,7 @@ static void queueAudio(Port& port, const void* data, bool paceDevice) {
             req.tv_nsec = static_cast<long>(DRAIN_SLEEP_US * 1000ULL);
             nanosleep(&req, nullptr);
         }
+        port.drc.Reset();
         return;
     }
 
@@ -574,6 +599,7 @@ static void queueAudio(Port& port, const void* data, bool paceDevice) {
                     return;
                 }
                 SDL_ClearQueuedAudio(port.device);
+                port.drc.Reset();
             }
             return;
         }
@@ -600,6 +626,7 @@ static void queueAudio(Port& port, const void* data, bool paceDevice) {
                     return;
                 }
                 SDL_ClearQueuedAudio(port.device);
+                port.drc.Reset();
                 break;
             }
             struct timespec req{};
@@ -633,6 +660,18 @@ static void queueAudio(Port& port, const void* data, bool paceDevice) {
                 port.lastCushionUs = nowWall;
             }
         }
+    }
+
+    if (audioDrcEnabled()) {
+        const AudioOutDrcOutput drcOut = port.drc.Process(
+            queueData,
+            queueSize,
+            drcFormatForSdl(port.spec.format),
+            static_cast<std::uint32_t>(port.spec.channels),
+            queuedBeforePush,
+            minQueued);
+        queueData = drcOut.data;
+        queueSize = drcOut.bytes;
     }
 
     if (SDL_QueueAudio(port.device, queueData, queueSize) < 0) {

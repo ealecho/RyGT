@@ -190,6 +190,10 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # FIX-RT-184: Dynamic Rate Control passthrough, underrun prevention, and phase continuity.
+    add_test_executable(audio_out_drc_tests tests/AudioOutDrc.cpp)
+    target_include_directories(audio_out_drc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME audio_out_drc COMMAND audio_out_drc_tests)
     # PERF-RT-182: lock-free ApplicationHeap callback dispatch and idempotent registration.
     add_test_executable(application_heap_fastpath_tests tests/ApplicationHeapFastpath.cpp
                         prx/libc/src/ApplicationHeap.cpp)
