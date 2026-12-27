@@ -39,8 +39,47 @@ int MutexSpinTries() {
 
 // Every 10 s on stderr, for [other, adaptive] mutexes: locks, how many found the lock held, and
 // how many of those got it while trying again.
+// PERF-RT-177: batch per-thread and flush every 256 locks so ~100k+ locks/s do not bounce one
+// shared cache line across every game thread.
 std::atomic<std::uint64_t> g_locks[2], g_held[2], g_spun[2];
 std::atomic<std::uint64_t> g_reportAt{0};
+
+constexpr std::uint32_t STATS_FLUSH_BATCH = 256;
+
+// Trivial thread-local storage remains valid even if a later guest TLS key destructor locks a
+// mutex after StatsFlusher has run; once tornDown is true, LockCounted updates the shared atomics.
+thread_local std::uint32_t g_localLocks[2] = {};
+thread_local std::uint32_t g_localHeld[2] = {};
+thread_local std::uint32_t g_localSpun[2] = {};
+thread_local bool g_localStatsTornDown = false;
+
+void FlushLocalStatsKind(int kind) noexcept {
+    if (g_localLocks[kind]) {
+        g_locks[kind].fetch_add(g_localLocks[kind], std::memory_order_relaxed);
+        g_localLocks[kind] = 0;
+    }
+    if (g_localHeld[kind]) {
+        g_held[kind].fetch_add(g_localHeld[kind], std::memory_order_relaxed);
+        g_localHeld[kind] = 0;
+    }
+    if (g_localSpun[kind]) {
+        g_spun[kind].fetch_add(g_localSpun[kind], std::memory_order_relaxed);
+        g_localSpun[kind] = 0;
+    }
+}
+
+struct ThreadMutexStatsFlusher {
+    ~ThreadMutexStatsFlusher() {
+        FlushLocalStatsKind(0);
+        FlushLocalStatsKind(1);
+        g_localStatsTornDown = true;
+    }
+};
+
+void EnsureStatsFlusher() {
+    thread_local ThreadMutexStatsFlusher flusher;
+    (void)flusher;
+}
 
 void ReportMutexes() {
     const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -48,6 +87,10 @@ void ReportMutexes() {
     auto due = g_reportAt.load(std::memory_order_relaxed);
     if (now < due || !g_reportAt.compare_exchange_strong(due, now + 10000, std::memory_order_relaxed)) return;
     if (due == 0) return;
+    if (!g_localStatsTornDown) {
+        FlushLocalStatsKind(0);
+        FlushLocalStatsKind(1);
+    }
     std::uint64_t v[6];
     for (int i = 0; i < 2; ++i) {
         v[i * 3] = g_locks[i].exchange(0, std::memory_order_relaxed);
@@ -62,9 +105,21 @@ void ReportMutexes() {
 template<typename TNative>
 void LockCounted(TNative& native, bool adaptive) {
     const int kind = adaptive ? 1 : 0;
-    g_locks[kind].fetch_add(1, std::memory_order_relaxed);
+    const bool tornDown = g_localStatsTornDown;
+    if (tornDown) {
+        g_locks[kind].fetch_add(1, std::memory_order_relaxed);
+    } else {
+        EnsureStatsFlusher();
+        if (++g_localLocks[kind] >= STATS_FLUSH_BATCH) {
+            FlushLocalStatsKind(kind);
+        }
+    }
     if (native.try_lock()) return;
-    g_held[kind].fetch_add(1, std::memory_order_relaxed);
+    if (tornDown) {
+        g_held[kind].fetch_add(1, std::memory_order_relaxed);
+    } else {
+        ++g_localHeld[kind];
+    }
     // Every mutex: GT Sport creates none as adaptive (a race: 6 to 8 million locks in 10 s on
     // ordinary ones, 1.6 to 2.3 million of them found held). The tries must stay few: at 200,000
     // held locks a second, 64 tries of 16 pauses each used up the cores the renderer runs on.
@@ -72,7 +127,11 @@ void LockCounted(TNative& native, bool adaptive) {
     for (int i = 0; i < tries; ++i) {
         __builtin_ia32_pause();
         if (native.try_lock()) {
-            g_spun[kind].fetch_add(1, std::memory_order_relaxed);
+            if (tornDown) {
+                g_spun[kind].fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ++g_localSpun[kind];
+            }
             return;
         }
     }
@@ -110,7 +169,7 @@ PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize) {
 
 template<typename TAcquire>
 int acquireMutex(PthreadMutex mutex, TAcquire acquire, int unavailable, bool tryOnly) {
-    const auto thread = std::this_thread::get_id();
+    const std::uint64_t thread = RytyThreads::CurrentOwnerId();
     const bool owned = mutex->_owner.load(std::memory_order_acquire) == thread;
     if (owned && mutex->_type != MutexType::Recursive) {
         if (tryOnly)
@@ -224,7 +283,7 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
     const auto current = slot.load(std::memory_order_acquire);
     if (current == destroyedMutex() || reinterpret_cast<std::uintptr_t>(current) == 1)
         return SCE_KERNEL_ERROR_EINVAL;
-    if (current && current->_owner.load(std::memory_order_acquire) != std::thread::id{})
+    if (current && current->_owner.load(std::memory_order_acquire) != 0)
         return SCE_KERNEL_ERROR_EBUSY;
     delete current;
     slot.store(destroyedMutex(), std::memory_order_release);
@@ -244,14 +303,14 @@ int APS5_VABI scePthreadMutexLock(PthreadMutex* mutex) {
 int APS5_VABI scePthreadMutexUnlock(PthreadMutex* mutex) {
     auto* current = resolveMutex(mutex, false);
     if (!current) return SCE_KERNEL_ERROR_EINVAL;
-    if (current->_owner.load(std::memory_order_acquire) != std::this_thread::get_id())
+    if (current->_owner.load(std::memory_order_acquire) != RytyThreads::CurrentOwnerId())
         return sceNotPermitted;
     if (current->_type == MutexType::Recursive) {
         if (--current->_count == 0)
-            current->_owner.store(std::thread::id{}, std::memory_order_release);
+            current->_owner.store(0, std::memory_order_release);
         current->_rmtx.unlock();
     } else {
-        current->_owner.store(std::thread::id{}, std::memory_order_release);
+        current->_owner.store(0, std::memory_order_release);
         current->_mtx.unlock();
     }
     return 0;

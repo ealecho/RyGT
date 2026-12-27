@@ -40,6 +40,12 @@ inline std::uint32_t CurrentThreadId() {
 }
 } // namespace AddressWaitDetail
 
+// PERF-RT-177: fast non-zero calling-thread id for mutex ownership checks without winpthreads'
+// std::this_thread::get_id() overhead.
+inline std::uint64_t CurrentOwnerId() noexcept {
+    return static_cast<std::uint64_t>(AddressWaitDetail::CurrentThreadId());
+}
+
 // 0 free, 1 locked, 2 locked and maybe waited for (U. Drepper, "Futexes Are Tricky", mutex 3).
 class AddressMutex {
 public:
@@ -154,6 +160,12 @@ private:
 
 using AddressMutex = std::timed_mutex;
 using AddressRecursiveMutex = std::recursive_timed_mutex;
+
+inline std::uint64_t CurrentOwnerId() noexcept {
+    static std::atomic<std::uint64_t> nextId{1};
+    thread_local const std::uint64_t id = nextId.fetch_add(1, std::memory_order_relaxed);
+    return id;
+}
 
 #endif
 
