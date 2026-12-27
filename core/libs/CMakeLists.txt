@@ -190,6 +190,10 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # PERF-RT-180: CoreBoost thread-ID tracking, unnamed retry cap and exited-TID pruning.
+    add_test_executable(core_boost_tracker_tests tests/CoreBoostTracker.cpp)
+    target_include_directories(core_boost_tracker_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME core_boost_tracker COMMAND core_boost_tracker_tests)
     # PERF-RT-179: O(log N) GuestAllocationsQuery without full-registry shared_ptr cloning.
     add_test_executable(guest_allocations_query_tests tests/GuestAllocationsQuery.cpp
                         prx/libc/src/GuestAllocations.cpp)
