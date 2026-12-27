@@ -8,7 +8,9 @@
 #include <limits>
 #include <iterator>
 #include <map>
+#include <set>
 #include <stdexcept>
+#include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -25,6 +27,9 @@ namespace {
 struct Registry {
     std::mutex mutex;
     std::map<std::uint64_t, std::shared_ptr<const Range>> ranges;
+    // Allocations that have been partially unmapped (so their original extent may contain holes
+    // reused by later fixed mappings), keyed uniquely by (allocationAddress, allocationBytes).
+    std::set<std::pair<std::uint64_t, std::size_t>> splitExtents;
     bool mainImageRegistered = false;
 };
 
@@ -350,6 +355,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
         keepIfCorrupt(exact->second);
         ranges.erase(exact);
+        registry().splitExtents.erase({range.address, range.bytes});
         return;
     }
     const auto last = ranges.lower_bound(range.address + range.bytes);
@@ -361,6 +367,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
         keepIfCorrupt(it->second);
         it = ranges.erase(it);
     }
+    registry().splitExtents.erase({range.address, range.bytes});
 }
 
 namespace {
@@ -470,6 +477,11 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         const bool last = !replacement.retainsAllocation(range);
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
         replacement.commit();
+        if (last) {
+            registry().splitExtents.erase({range.allocationAddress, range.allocationBytes});
+        } else {
+            registry().splitExtents.emplace(range.allocationAddress, range.allocationBytes);
+        }
         any = true;
         cursor = pieceEnd;
     }
@@ -492,63 +504,76 @@ bool GuestAllocationsQuery_nid_postfix(std::uintptr_t address, bool findNext, Ra
     const auto& ranges = registry().ranges;
     if (ranges.empty()) return false;
 
-    const auto coversAllocation = [address](const Range& r) {
-        return r.readable && r.bytes != 0 &&
-               address >= r.allocationAddress &&
-               address < r.allocationAddress + r.allocationBytes;
+    // Return the lowest-key readable sub-range belonging to (allocAddr, allocBytes), preserving
+    // the exact fallback protection selected by the original key-order lease scan.
+    const auto firstReadableOf = [&ranges](std::uint64_t allocAddr, std::size_t allocBytes) -> const Range* {
+        const auto allocEnd = allocAddr + allocBytes;
+        for (auto cur = ranges.lower_bound(allocAddr); cur != ranges.end() && cur->first < allocEnd; ++cur) {
+            const auto& r = *cur->second;
+            if (r.allocationAddress == allocAddr && r.allocationBytes == allocBytes &&
+                r.readable && r.bytes != 0) {
+                return &r;
+            }
+        }
+        return nullptr;
     };
 
+    const auto& splitExtents = registry().splitExtents;
     const auto it = ranges.upper_bound(address);
 
-    // Check the preceding entry and any sibling sub-ranges of the same allocation (e.g. if an
-    // earlier sub-range was protected PROT_NONE while a sibling sub-range remains readable).
+    const Range* best = nullptr;
     if (it != ranges.begin()) {
-        auto prev = std::prev(it);
-        const auto allocAddr = prev->second->allocationAddress;
-        const auto allocEnd = allocAddr + prev->second->allocationBytes;
-        if (address >= allocAddr && address < allocEnd) {
-            if (coversAllocation(*prev->second)) {
-                *out = *prev->second;
+        const auto& prev = *std::prev(it)->second;
+        if (address >= prev.allocationAddress &&
+            address < prev.allocationAddress + prev.allocationBytes) {
+            best = firstReadableOf(prev.allocationAddress, prev.allocationBytes);
+            if (best != nullptr && splitExtents.empty()) {
+                *out = *best;
                 return true;
-            }
-            for (auto back = prev; back != ranges.begin();) {
-                --back;
-                if (back->second->allocationAddress != allocAddr) break;
-                if (coversAllocation(*back->second)) {
-                    *out = *back->second;
-                    return true;
-                }
-            }
-            for (auto fwd = it; fwd != ranges.end() && fwd->second->allocationAddress == allocAddr; ++fwd) {
-                if (coversAllocation(*fwd->second)) {
-                    *out = *fwd->second;
-                    return true;
-                }
             }
         }
     }
 
-    // Also handle the case where `address` falls inside an unmapped hole before a remaining
-    // readable sub-range of the same allocation.
-    for (auto fwd = it; fwd != ranges.end(); ++fwd) {
-        const auto& r = *fwd->second;
-        if (r.allocationAddress > address) break;
-        if (coversAllocation(r)) {
-            *out = r;
-            return true;
+    // If any allocation was partially unmapped, its original extent may enclose other ranges
+    // placed inside its holes. Check all split extents covering `address` and keep the candidate
+    // with the lowest first-readable range key (matching the original key-order lease scan).
+    for (const auto& [allocAddr, allocBytes] : splitExtents) {
+        if (allocAddr > address) break;
+        if (address < allocAddr + allocBytes) {
+            if (const Range* cand = firstReadableOf(allocAddr, allocBytes)) {
+                if (best == nullptr || cand->address < best->address) best = cand;
+            }
         }
+    }
+    if (best != nullptr) {
+        *out = *best;
+        return true;
     }
 
     if (!findNext) return false;
 
-    // Distinct allocations never overlap, so allocationAddress is monotonically non-decreasing
-    // with map key; the first readable entry with allocationAddress > address is the minimum.
     for (auto fwd = it; fwd != ranges.end(); ++fwd) {
         const auto& r = *fwd->second;
         if (r.readable && r.bytes != 0 && r.allocationAddress > address) {
-            *out = r;
-            return true;
+            best = &r;
+            break;
         }
+    }
+    if (!splitExtents.empty()) {
+        const auto seStart = splitExtents.upper_bound({address, std::numeric_limits<std::size_t>::max()});
+        for (auto se = seStart; se != splitExtents.end(); ++se) {
+            if (best != nullptr && se->first > best->allocationAddress) break;
+            if (const Range* cand = firstReadableOf(se->first, se->second)) {
+                if (best == nullptr || se->first < best->allocationAddress ||
+                    (se->first == best->allocationAddress && cand->address < best->address)) {
+                    best = cand;
+                }
+            }
+        }
+    }
+    if (best != nullptr) {
+        *out = *best;
+        return true;
     }
     return false;
 }
