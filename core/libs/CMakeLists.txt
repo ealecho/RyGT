@@ -1,4 +1,4 @@
-if(NOT WIN32)
+﻿if(NOT WIN32)
     string(REPLACE "-static " "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ")
     string(STRIP "${CMAKE_EXE_LINKER_FLAGS}" CMAKE_EXE_LINKER_FLAGS)
 endif()
@@ -190,6 +190,10 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # PERF-RT-178: zero-copy AJM input view, multi-buffer concatenation and tail padding.
+    add_test_executable(ajm_input_view_tests tests/AjmInputView.cpp)
+    target_include_directories(ajm_input_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME ajm_input_view COMMAND ajm_input_view_tests)
     # FIX-RT-176: libSceAudioOut queue sizing, underrun cushion, stall detection and lock ordering.
     add_test_executable(audio_out_queue_tests tests/AudioOutQueue.cpp)
     target_include_directories(audio_out_queue_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
