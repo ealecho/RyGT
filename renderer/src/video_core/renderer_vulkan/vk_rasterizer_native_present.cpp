@@ -135,11 +135,7 @@ void NativeRenderer::Splice(std::source_location where) {
             if(flight.tick<=completed) {flight.lease.reset();if(!Native::Rhi::TryEnqueueCompleted(*device,flight.release))continue;flight.tick=0;--sidecar->ahead_live;}
         }
     }
-    for (auto& snapshot : s.pooled_snapshots) {
-        if (!snapshot_pool.Retire(snapshot, std::max(tick, boundary_signal)))
-            s.keep.push_back(std::move(snapshot));
-    }
-    s.pooled_snapshots.clear();
+    RetireStreamPools(s, std::max(tick, boundary_signal));
     s.keep.clear(); // freed by the device once the GPU ran this list (NAT-107)
     s.gathers.clear(); // PERF-GTS-365: they went with the list
     s.gather_max = 0;

@@ -622,10 +622,7 @@ void NativeRenderer::SubmitAsync() {
         upload.binding = {};
     }
     LeaveBindPart(s, tick);
-    for (auto& snapshot : s.pooled_snapshots) {
-        if (!snapshot_pool.Retire(snapshot, tick)) s.keep.push_back(std::move(snapshot));
-    }
-    s.pooled_snapshots.clear();
+    RetireStreamPools(s, tick);
     s.keep.clear();
     s.gathers.clear();
     s.gather_max = 0;

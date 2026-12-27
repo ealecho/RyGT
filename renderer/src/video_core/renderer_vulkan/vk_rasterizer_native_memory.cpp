@@ -663,7 +663,7 @@ void NativeRenderer::FaultAhead(VAddr begin, VAddr end) {
                 if (it == cpu_recent_pages.end() || now < it->second || now - it->second > 600)
                     return false;
                 if (!page_snapshots.contains(page)) {
-                    auto copy = std::make_unique<std::array<u8, 4096>>();
+                    auto copy = Native::AcquirePageSnapshot();
                     if (!Native::CopyPageWithoutFault(copy->data(), reinterpret_cast<void*>(page), 4096))
                         return false;
                     page_snapshots.emplace(page, std::move(copy));
@@ -746,10 +746,10 @@ void NativeRenderer::OnCpuWrite(VAddr address, u64 size, u64 exact) {
         region_fault = in_region;
         if (in_region) {
             boost::container::small_vector<
-                std::pair<VAddr, std::unique_ptr<std::array<u8, 4096>>>, 2>
+                std::pair<VAddr, Native::PageSnapshotPtr>, 2>
                 copies;
             for (VAddr page = begin; page < end; page += 4096) {
-                auto copy = std::make_unique<std::array<u8, 4096>>();
+                auto copy = Native::AcquirePageSnapshot();
                 if (Core::RytyMemory::GuardedCopy(copy->data(),
                                                   reinterpret_cast<const void*>(page), 4096)) {
                     copies.emplace_back(page, std::move(copy));
