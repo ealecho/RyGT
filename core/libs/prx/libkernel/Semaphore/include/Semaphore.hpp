@@ -9,6 +9,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/Pthread/include/AddressMutex.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 
 constexpr int KERNEL_SEMA_OK = 0;
@@ -16,7 +17,8 @@ constexpr int KERNEL_SEMA_OK = 0;
 struct KernelSemaPrivate {
     KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCount, std::string name, bool isFifo);
 
-    std::mutex mutex;
+    // PERF-RT-177: handle-free AddressMutex matches PthreadMutexPrivate.
+    RytyThreads::AddressMutex mutex;
     TimedWait::Condition condition;
     std::string name;
     std::int32_t tokenCount;
@@ -24,6 +26,7 @@ struct KernelSemaPrivate {
     bool isFifo;
     bool deleted = false;
     std::int32_t waiterCount = 0;
+    std::int32_t multiWaiterCount = 0;
     std::int32_t initCount = 0;
     std::uint64_t cancelGeneration = 0;
 };

@@ -54,7 +54,7 @@ struct RefreshPagePlan {
     std::vector<VideoCore::DirectMemory::LeasedPart> whole;
     std::vector<std::pair<VAddr, VAddr>> downloads;
     std::vector<std::vector<VideoCore::DirectMemory::LeasedPart>> download_parts;
-    std::unique_ptr<std::array<u8, 4096>> before; ///< from before the CPU's first write
+    Native::PageSnapshotPtr before; ///< from before the CPU's first write
     vk::Buffer upload{};
     u64 upload_offset{};
     u8* mapped{};
