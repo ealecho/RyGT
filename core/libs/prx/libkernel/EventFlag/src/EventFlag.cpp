@@ -97,7 +97,7 @@ int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
     if (ef->_deleted) return SCE_KERNEL_ERROR_ESRCH;
     ef->_pattern |= bit_pattern;
     if (TraceSync()) std::fprintf(stderr, "[evf] set %p '%s' |=0x%llx -> 0x%llx\n", static_cast<void*>(ef), ef->_name.c_str(), static_cast<unsigned long long>(bit_pattern), static_cast<unsigned long long>(ef->_pattern));
-    ef->_changed.NotifyAll();
+    if (ef->_waiters != 0) ef->_changed.NotifyAll();
     return SCE_OK;
 }
 
@@ -116,7 +116,7 @@ int APS5_VABI sceKernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern,
     if (num_wait_threads) *num_wait_threads = ef->_waiters;
     ef->_pattern = set_pattern;
     ++ef->_cancelGeneration;
-    ef->_changed.NotifyAll();
+    if (ef->_waiters != 0) ef->_changed.NotifyAll();
     return SCE_OK;
 }
 

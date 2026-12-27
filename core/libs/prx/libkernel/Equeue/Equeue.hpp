@@ -72,6 +72,7 @@ private:
     bool NextTimerWaitMicros(uint64_t nowNs, uint32_t* out) const;
 
     std::list<KernelEqueueEvent> m_events;
+    std::size_t m_timerCount = 0;
     std::mutex m_mutex;
     TimedWait::Condition m_cond;
     std::string m_name;
