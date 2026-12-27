@@ -219,6 +219,7 @@ public:
         }*/
 
         if (ime_mode) {
+            g_ime_ui.reset();
             g_ime_state = std::make_unique<ImeState>(&m_param.ime, &m_param.ime_ext);
             g_ime_ui = std::make_unique<ImeUi>(g_ime_state.get(), &m_param.ime, &m_param.ime_ext);
 
@@ -373,13 +374,11 @@ Error PS4_SYSV_ABI sceImeClose() {
         return Error::NOT_OPENED;
     }
 
+    // Tear down g_ime_ui first (waiting for any in-flight Draw() on PresentThread) before freeing
+    // g_ime_state and g_ime_handler, which owns the OrbisImeParam referenced by ImeUi.
+    g_ime_ui.reset();
+    g_ime_state.reset();
     g_ime_handler.reset();
-    if (g_ime_handler) {
-        LOG_ERROR(Lib_Ime, "Failed to close IME handler, it is still open");
-        return Error::INTERNAL;
-    }
-    g_ime_ui = std::make_unique<ImeUi>();
-    g_ime_state = std::make_unique<ImeState>();
 
     LOG_DEBUG(Lib_Ime, "IME closed successfully");
     return Error::OK;

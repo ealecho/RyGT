@@ -32,6 +32,11 @@ add_executable(native_snapshot_memo_test test_immutable_upload_memo.cpp)
 target_include_directories(native_snapshot_memo_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(native_snapshot_memo_test PRIVATE cxx_std_20)
 add_test(NAME native_snapshot_memo COMMAND native_snapshot_memo_test)
+# PERF-SGT-524: bounded DeviceLocal scratch pools and lock-free VEH 4 KB page snapshot pool.
+add_executable(native_renderer_scratch_pool_test test_renderer_scratch_pool.cpp)
+target_include_directories(native_renderer_scratch_pool_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_compile_features(native_renderer_scratch_pool_test PRIVATE cxx_std_20)
+add_test(NAME native_renderer_scratch_pool COMMAND native_renderer_scratch_pool_test)
 # FIX-SGT-044: the kept descriptor sets' per-handle lists.
 add_executable(native_kept_set_users_test test_kept_set_users.cpp)
 target_include_directories(native_kept_set_users_test PRIVATE ${CMAKE_SOURCE_DIR})
