@@ -57,6 +57,18 @@ bool IsBusy(const wchar_t* name) {
     return false;
 }
 
+std::uint64_t ReadThreadCreationTime(HANDLE thread) {
+    FILETIME creation{};
+    FILETIME exitTime{};
+    FILETIME kernelTime{};
+    FILETIME userTime{};
+    if (!GetThreadTimes(thread, &creation, &exitTime, &kernelTime, &userTime)) {
+        return 0;
+    }
+    return (static_cast<std::uint64_t>(creation.dwHighDateTime) << 32u) |
+           static_cast<std::uint64_t>(creation.dwLowDateTime);
+}
+
 void Watch(std::uint64_t mask) {
     const HMODULE kernel = GetModuleHandleA("kernel32.dll");
     const auto describe = reinterpret_cast<GetThreadDescriptionFn>(GetProcAddress(kernel, "GetThreadDescription"));
@@ -72,7 +84,8 @@ void Watch(std::uint64_t mask) {
     std::unordered_set<std::uint32_t> live;
     constexpr DWORD kActivePollMs = 1000;
     constexpr DWORD kSteadyPollMs = 3000;
-    for (;;) {
+    std::uint32_t poll = 0;
+    for (;; ++poll) {
         live.clear();
         bool sawNewOrPending = false;
         const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -84,38 +97,43 @@ void Watch(std::uint64_t mask) {
                 const auto tid = static_cast<std::uint32_t>(entry.th32ThreadID);
                 live.insert(tid);
                 if (tracker.NoteSeen(tid)) sawNewOrPending = true;
-                if (!tracker.ShouldProbe(tid)) continue;
+                if (!tracker.ShouldProbe(tid, poll)) continue;
                 const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION |
                     THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
                 if (thread == nullptr) {
-                    tracker.MarkUnnamed(tid);
+                    tracker.MarkInspectionFailed(tid, poll);
                     continue;
                 }
+                const std::uint64_t creationTime = ReadThreadCreationTime(thread);
                 PWSTR name = nullptr;
                 if (SUCCEEDED(describe(thread, &name)) && name != nullptr) {
                     if (name[0] != L'\0') {
-                        // Named threads (busy or not) do not need to be reopened every poll.
-                        tracker.MarkSettled(tid);
                         if (IsBusy(name)) {
-                            const bool pinned = SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(mask)) != 0;
-                            if (set_thread != nullptr)
-                                set_thread(thread, ThreadPowerThrottlingClass, &full_speed, sizeof(full_speed));
-                            if (std::wcscmp(name, L"Job#0") == 0) SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
-                            else if (std::wcscmp(name, L"SceSndzAudioOutMain") == 0) SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
-                            std::fprintf(stderr, "[pcores] %ls (tid %lu) -> P-cores 0x%llx%s\n", name, entry.th32ThreadID,
-                                static_cast<unsigned long long>(mask), pinned ? "" : " (not pinned)");
-                            std::fflush(stderr);
+                            if (tracker.ShouldApplyBoost(tid, creationTime)) {
+                                const bool pinned = SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(mask)) != 0;
+                                if (set_thread != nullptr)
+                                    set_thread(thread, ThreadPowerThrottlingClass, &full_speed, sizeof(full_speed));
+                                if (std::wcscmp(name, L"Job#0") == 0) SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+                                else if (std::wcscmp(name, L"SceSndzAudioOutMain") == 0) SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+                                std::fprintf(stderr, "[pcores] %ls (tid %lu) -> P-cores 0x%llx%s\n", name, entry.th32ThreadID,
+                                    static_cast<unsigned long long>(mask), pinned ? "" : " (not pinned)");
+                                std::fflush(stderr);
+                            }
+                            tracker.MarkBoosted(tid, creationTime, poll);
+                        } else {
+                            // Named non-busy threads skip normal polls and revalidate periodically
+                            // so later scePthreadRename or mid-poll TID reuse is still caught.
+                            tracker.MarkNamedNonBusy(tid, creationTime, poll);
                         }
                     } else {
                         // Allow newly created threads a few polls to set their description before settling.
-                        tracker.MarkUnnamed(tid);
-                        if (tracker.ShouldProbe(tid)) sawNewOrPending = true;
+                        tracker.MarkUnnamed(tid, creationTime, poll);
+                        if (tracker.ShouldProbe(tid, poll)) sawNewOrPending = true;
                     }
                     LocalFree(name);
                 } else {
                     if (name != nullptr) LocalFree(name);
-                    tracker.MarkUnnamed(tid);
-                    if (tracker.ShouldProbe(tid)) sawNewOrPending = true;
+                    tracker.MarkInspectionFailed(tid, poll);
                 }
                 CloseHandle(thread);
             }
