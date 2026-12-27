@@ -34,16 +34,45 @@ public:
         }
         return {};
     }
+    // Drops all retained buffers whose GPU tick has completed so memory-pressure paths can reclaim
+    // VRAM without touching in-flight submissions.
+    std::uint64_t TrimCompleted(std::uint64_t completed_tick) {
+        std::uint64_t freed = 0;
+        for (auto it = buffers.begin(); it != buffers.end();) {
+            if (it->tick <= completed_tick) {
+                const auto bytes = it->buffer->Size();
+                retained_bytes -= bytes;
+                freed += bytes;
+                it = buffers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return freed;
+    }
     // A rejected buffer remains owned by the caller for normal deferred destruction.
-    bool Retire(std::unique_ptr<Buffer>& buffer, std::uint64_t tick) {
-        if (!buffer || !tick || buffer->Size() > Limit - retained_bytes) return false;
+    // When `completed_tick` is provided and the pool is full, oldest completed buffers from
+    // unused size classes are evicted first so active classes stay pooled.
+    bool Retire(std::unique_ptr<Buffer>& buffer, std::uint64_t tick, std::uint64_t completed_tick = 0) {
+        if (!buffer || !tick || buffer->Size() > Limit) return false;
+        const auto bytes = buffer->Size();
+        if (bytes > Limit - retained_bytes && completed_tick > 0) {
+            for (auto it = buffers.begin(); it != buffers.end() && bytes > Limit - retained_bytes;) {
+                if (it->tick <= completed_tick) {
+                    retained_bytes -= it->buffer->Size();
+                    it = buffers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (bytes > Limit - retained_bytes) return false;
         try {
             if (buffers.size() == buffers.capacity())
                 buffers.reserve(buffers.empty() ? 8 : buffers.size() * 2);
         } catch (...) {
             return false;
         }
-        const auto bytes = buffer->Size();
         buffers.push_back({std::move(buffer), tick});
         retained_bytes += bytes;
         return true;

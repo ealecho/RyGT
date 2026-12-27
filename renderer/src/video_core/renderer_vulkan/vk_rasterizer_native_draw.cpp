@@ -6380,9 +6380,14 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
                     scratch = hull_lds_pool.Take(pooled_size, r.scheduler.GetWorkSemaphore()->KnownGpuTick());
                 }
                 if (!scratch) {
-                    scratch = device->CreateBuffer({.size = alloc_size,
+                    const Native::Rhi::BufferDesc desc{.size = alloc_size,
                         .usage = Native::Rhi::BufferUsageStorage | Native::Rhi::BufferUsageDeviceAddress | Native::Rhi::BufferUsageTransferDst,
-                        .memory = Native::Rhi::MemoryKind::DeviceLocal, .name = "hull LDS scratch"});
+                        .memory = Native::Rhi::MemoryKind::DeviceLocal, .name = "hull LDS scratch"};
+                    scratch = device->CreateBuffer(desc);
+                    if (!scratch) {
+                        TrimCompletedScratchPools();
+                        scratch = device->CreateBuffer(desc);
+                    }
                 }
                 if (scratch && scratch->GpuAddress() && (scratch->GpuAddress() & 3u) == 0 &&
                     u32(scratch->GpuAddress() >> 32) != ~0u) {

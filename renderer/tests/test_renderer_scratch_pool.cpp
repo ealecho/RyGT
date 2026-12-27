@@ -52,25 +52,35 @@ void TestRetiredPoolLimitAndTicks() {
     auto a = std::make_unique<DummyBuffer>(64 * 1024);
     auto b = std::make_unique<DummyBuffer>(64 * 1024);
     auto c = std::make_unique<DummyBuffer>(64 * 1024);
-    const DummyBuffer* a_raw = a.get();
 
     CHECK(pool.Retire(a, 10));
     CHECK(!a);
     CHECK(pool.Retire(b, 20));
     CHECK(!b);
-    // Third 64 KB buffer exceeds the 128 KB pool limit; caller retains ownership.
-    CHECK(!pool.Retire(c, 25));
+    // Third 64 KB buffer exceeds the 128 KB pool limit when nothing is completed yet; caller keeps ownership.
+    CHECK(!pool.Retire(c, 25, 9));
     CHECK(c != nullptr);
     CHECK(pool.RetainedBytes() == 128 * 1024);
 
-    // Must not hand out a buffer whose submission tick has not completed.
-    CHECK(pool.Take(64 * 1024, 9) == nullptr);
-    auto taken = pool.Take(64 * 1024, 10);
-    CHECK(taken.get() == a_raw);
+    // Once tick 10 completes, retiring a new size class (32 KB) evicts the oldest
+    // completed buffer (tick 10) while preserving in-flight tick 20.
+    auto d = std::make_unique<DummyBuffer>(32 * 1024);
+    const DummyBuffer* d_raw = d.get();
+    CHECK(pool.Retire(d, 30, 10));
+    CHECK(!d);
+    CHECK(pool.RetainedBytes() == 96 * 1024);
+    CHECK(pool.Take(64 * 1024, 10) == nullptr); // tick-10 64 KB buffer was evicted
+    CHECK(pool.Take(32 * 1024, 29) == nullptr); // tick-30 buffer is still in-flight
+    auto taken_d = pool.Take(32 * 1024, 30);
+    CHECK(taken_d.get() == d_raw);
     CHECK(pool.RetainedBytes() == 64 * 1024);
-    CHECK(pool.Take(64 * 1024, 15) == nullptr);
-    auto taken_b = pool.Take(64 * 1024, 20);
-    CHECK(taken_b != nullptr);
+
+    // TrimCompleted frees only completed entries and never drops in-flight buffers.
+    auto e = std::make_unique<DummyBuffer>(32 * 1024);
+    CHECK(pool.Retire(e, 40, 20));
+    CHECK(pool.TrimCompleted(25) == 64 * 1024); // frees tick-20 buffer, keeps tick-40
+    CHECK(pool.RetainedBytes() == 32 * 1024);
+    CHECK(pool.TrimCompleted(40) == 32 * 1024);
     CHECK(pool.Empty());
     CHECK(pool.RetainedBytes() == 0);
 }

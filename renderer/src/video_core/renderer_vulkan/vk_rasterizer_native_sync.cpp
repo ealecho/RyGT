@@ -1456,10 +1456,15 @@ void NativeRenderer::CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEn
         staging = transfer_staging_pool.Take(pooled_size, r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     }
     if (!staging) {
-        staging = device->CreateBuffer({.size = alloc_size,
-                                        .usage = Native::Rhi::BufferUsageTransferSrc | Native::Rhi::BufferUsageTransferDst,
-                                        .memory = Native::Rhi::MemoryKind::DeviceLocal,
-                                        .name = "native shadow tile copy"});
+        const Native::Rhi::BufferDesc desc{.size = alloc_size,
+                                           .usage = Native::Rhi::BufferUsageTransferSrc | Native::Rhi::BufferUsageTransferDst,
+                                           .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                           .name = "native shadow tile copy"};
+        staging = device->CreateBuffer(desc);
+        if (!staging) {
+            TrimCompletedScratchPools();
+            staging = device->CreateBuffer(desc);
+        }
     }
     if (!staging) return; // the tiles wait for the next use
     Stream& s = Begin();
@@ -1600,11 +1605,16 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
         staging = transfer_staging_pool.Take(pooled_size, r.scheduler.GetWorkSemaphore()->KnownGpuTick());
     }
     if (!staging) {
-        staging = device->CreateBuffer({.size = alloc_size,
-                                        .usage = Native::Rhi::BufferUsageTransferSrc |
-                                                 Native::Rhi::BufferUsageTransferDst,
-                                        .memory = Native::Rhi::MemoryKind::DeviceLocal,
-                                        .name = "native depth twin copy"});
+        const Native::Rhi::BufferDesc desc{.size = alloc_size,
+                                           .usage = Native::Rhi::BufferUsageTransferSrc |
+                                                    Native::Rhi::BufferUsageTransferDst,
+                                           .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                           .name = "native depth twin copy"};
+        staging = device->CreateBuffer(desc);
+        if (!staging) {
+            TrimCompletedScratchPools();
+            staging = device->CreateBuffer(desc);
+        }
     }
     if (!staging) {
         return;
