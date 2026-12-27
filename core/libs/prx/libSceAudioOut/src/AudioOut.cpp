@@ -124,6 +124,8 @@ struct Port {
     std::vector<std::uint8_t> convertBuf;
     std::vector<std::uint8_t> silenceBuf;
     std::uint64_t lastCushionUs = 0;
+    std::uint64_t secondaryStallStartUs = 0;
+    std::uint32_t secondaryStallQueued = 0;
     float tracePeak = 0.0f;   // APS5_TRACE_AUDIOOUT: loudest sample since the last report
     std::uint32_t traceBlocks = 0;
     std::uint32_t traceUnderruns = 0;
@@ -166,10 +168,12 @@ static void resetPortState(Port& port) {
     port.baseCvt = {};
     port.cvtNeeded = false;
     port.nextDeviceProbe = 0;
-    port.prepareBuf.clear();
-    port.convertBuf.clear();
-    port.silenceBuf.clear();
+    std::vector<std::uint8_t>{}.swap(port.prepareBuf);
+    std::vector<std::uint8_t>{}.swap(port.convertBuf);
+    std::vector<std::uint8_t>{}.swap(port.silenceBuf);
     port.lastCushionUs = 0;
+    port.secondaryStallStartUs = 0;
+    port.secondaryStallQueued = 0;
     port.tracePeak = 0.0f;
     port.traceBlocks = 0;
     port.traceUnderruns = 0;
@@ -180,9 +184,9 @@ static void resetPortState(Port& port) {
     port.pad = {};
     port.nextPadProbe = 0;
     port.nextPadRoute = 0;
-    port.padMix.clear();
-    port.padFrames.clear();
-    port.padSilence.clear();
+    std::vector<float>{}.swap(port.padMix);
+    std::vector<float>{}.swap(port.padFrames);
+    std::vector<float>{}.swap(port.padSilence);
 }
 
 static bool ensureSdlAudio() {
@@ -544,11 +548,37 @@ static void queueAudio(Port& port, const void* data, bool paceDevice) {
 
     // FIX-RT-176: in multi-port sceAudioOutOutputs batches, only the primary port paces the game.
     // Secondary ports (e.g. silent pad speaker or audio3d ports on separate SDL devices) must not
-    // block the main audio port when their WASAPI clocks drift slightly ahead.
+    // block the main audio port when their WASAPI clocks drift slightly ahead, while still
+    // recovering non-blockingly if their SDL queue stops draining over DRAIN_TIMEOUT_US.
     if (!paceDevice) {
         if (initialQueued > minQueued * 2u) {
+            const std::uint64_t nowWall = wallTimeUs();
+            if (port.secondaryStallStartUs == 0 || initialQueued < port.secondaryStallQueued) {
+                port.secondaryStallStartUs = nowWall;
+                port.secondaryStallQueued = initialQueued;
+            } else if (nowWall - port.secondaryStallStartUs > DRAIN_TIMEOUT_US) {
+                const bool stopped = SDL_GetAudioDeviceStatus(port.device) == SDL_AUDIO_STOPPED;
+                const std::uint32_t trackedQueued = port.secondaryStallQueued;
+                port.secondaryStallStartUs = 0;
+                port.secondaryStallQueued = 0;
+                if (stopped || AudioOutDrainStalled(trackedQueued, initialQueued)) {
+                    const std::uint64_t now = sceKernelGetProcessTime();
+                    std::fprintf(stderr,
+                                 "[audioout] FIX-RT-176 port %d: secondary audio device %s (queued %u bytes over 200 ms), reopening\n",
+                                 portIndex(port) + 1, stopped ? "stopped" : "stalled", initialQueued);
+                    closeDevice(port);
+                    if (now >= port.nextDeviceProbe) {
+                        port.nextDeviceProbe = now + DEVICE_PROBE_INTERVAL_US;
+                        openDevice(port);
+                    }
+                    return;
+                }
+                SDL_ClearQueuedAudio(port.device);
+            }
             return;
         }
+        port.secondaryStallStartUs = 0;
+        port.secondaryStallQueued = 0;
     } else {
         const std::uint64_t waitStart = sceKernelGetProcessTime();
 
@@ -622,11 +652,10 @@ static bool portTypeValid(int type) {
 }
 
 static Port* getPortSlot(int handle) {
-    const int idx = handle - 1;
-    if (idx < 0 || idx >= PORTS_MAX) {
+    if (handle < 1 || handle > PORTS_MAX) {
         return nullptr;
     }
-    return &g_ports[idx];
+    return &g_ports[handle - 1];
 }
 
 extern "C" {
@@ -758,19 +787,27 @@ int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) 
     }
 
     std::array<int, AUDIO_OUT_PORTS_MAX> stackHandles{};
+    std::array<const void*, AUDIO_OUT_PORTS_MAX> stackPtrs{};
     std::vector<int> heapHandles;
+    std::vector<const void*> heapPtrs;
     const int* handleList = nullptr;
+    const void* const* ptrList = nullptr;
     if (num <= AUDIO_OUT_PORTS_MAX) {
         for (std::uint32_t i = 0; i < num; i++) {
             stackHandles[i] = param[i].handle;
+            stackPtrs[i] = param[i].ptr;
         }
         handleList = stackHandles.data();
+        ptrList = stackPtrs.data();
     } else {
         heapHandles.resize(num);
+        heapPtrs.resize(num);
         for (std::uint32_t i = 0; i < num; i++) {
             heapHandles[i] = param[i].handle;
+            heapPtrs[i] = param[i].ptr;
         }
         handleList = heapHandles.data();
+        ptrList = heapPtrs.data();
     }
 
     std::array<std::size_t, AUDIO_OUT_PORTS_MAX> lockOrder{};
@@ -791,13 +828,13 @@ int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) 
         ensureDevice(g_ports[lockOrder[i]]);
     }
 
-    Port& first = g_ports[param[0].handle - 1];
+    Port& first = g_ports[handleList[0] - 1];
     const std::uint64_t blockUs = (1000000ULL * first.samplesNum) / first.freq;
     const std::uint64_t now = sceKernelGetProcessTime();
 
     std::uint64_t maxWait = 0;
     for (std::uint32_t i = 0; i < num; i++) {
-        Port& p = g_ports[param[i].handle - 1];
+        Port& p = g_ports[handleList[i] - 1];
         const std::uint64_t next = p.lastOutputTime + blockUs;
         const std::uint64_t wait = next > now ? next - now : 0;
         if (wait > maxWait) {
@@ -805,40 +842,38 @@ int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) 
         }
     }
 
-    bool anyDevice = false;
+    // Select a device-backed pacing port (preferring PORT_TYPE_MAIN); if none can pace via SDL,
+    // fall back to timestamp pacing so no batch ever runs unpaced.
+    int pacingHandle = 0;
     for (std::uint32_t i = 0; i < num; i++) {
-        if (pacedByDevice(g_ports[param[i].handle - 1])) {
-            anyDevice = true;
-            break;
+        Port& p = g_ports[handleList[i] - 1];
+        if (p.type == PORT_TYPE_MAIN) {
+            boostAudioThreadPriority();
+            if (pacedByDevice(p)) {
+                pacingHandle = handleList[i];
+                break;
+            }
+        } else if (pacingHandle == 0 && pacedByDevice(p)) {
+            pacingHandle = handleList[i];
         }
     }
 
-    if (maxWait != 0 && !anyDevice) {
+    if (maxWait != 0 && pacingHandle == 0) {
         struct timespec req{};
         req.tv_sec = static_cast<time_t>(maxWait / 1000000ULL);
         req.tv_nsec = static_cast<long>((maxWait % 1000000ULL) * 1000ULL);
         nanosleep(&req, nullptr);
     }
 
-    int primaryHandle = param[0].handle;
     for (std::uint32_t i = 0; i < num; i++) {
-        Port& p = g_ports[param[i].handle - 1];
-        if (p.type == PORT_TYPE_MAIN) {
-            primaryHandle = param[i].handle;
-            boostAudioThreadPriority();
-            break;
-        }
-    }
-
-    for (std::uint32_t i = 0; i < num; i++) {
-        Port& port = g_ports[param[i].handle - 1];
-        traceLevel(port, param[i].ptr);
-        queueAudio(port, param[i].ptr, param[i].handle == primaryHandle);
+        Port& port = g_ports[handleList[i] - 1];
+        traceLevel(port, ptrList[i]);
+        queueAudio(port, ptrList[i], pacingHandle != 0 && handleList[i] == pacingHandle);
     }
 
     const std::uint64_t done = sceKernelGetProcessTime();
     for (std::uint32_t i = 0; i < num; i++) {
-        g_ports[param[i].handle - 1].lastOutputTime = done;
+        g_ports[handleList[i] - 1].lastOutputTime = done;
     }
 
     return static_cast<int>(first.samplesNum);
