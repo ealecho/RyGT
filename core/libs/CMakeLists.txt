@@ -190,6 +190,11 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # PERF-RT-179: O(log N) GuestAllocationsQuery without full-registry shared_ptr cloning.
+    add_test_executable(guest_allocations_query_tests tests/GuestAllocationsQuery.cpp
+                        prx/libc/src/GuestAllocations.cpp)
+    target_include_directories(guest_allocations_query_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME guest_allocations_query COMMAND guest_allocations_query_tests)
     # PERF-RT-178: zero-copy AJM input view, multi-buffer concatenation and tail padding.
     add_test_executable(ajm_input_view_tests tests/AjmInputView.cpp)
     target_include_directories(ajm_input_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

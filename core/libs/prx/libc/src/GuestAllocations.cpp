@@ -8,7 +8,9 @@
 #include <limits>
 #include <iterator>
 #include <map>
+#include <set>
 #include <stdexcept>
+#include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -25,6 +27,9 @@ namespace {
 struct Registry {
     std::mutex mutex;
     std::map<std::uint64_t, std::shared_ptr<const Range>> ranges;
+    // Allocations that have been partially unmapped (so their original extent may contain holes
+    // reused by later fixed mappings), keyed uniquely by (allocationAddress, allocationBytes).
+    std::set<std::pair<std::uint64_t, std::size_t>> splitExtents;
     bool mainImageRegistered = false;
 };
 
@@ -350,6 +355,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
         keepIfCorrupt(exact->second);
         ranges.erase(exact);
+        registry().splitExtents.erase({range.address, range.bytes});
         return;
     }
     const auto last = ranges.lower_bound(range.address + range.bytes);
@@ -361,6 +367,7 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
         keepIfCorrupt(it->second);
         it = ranges.erase(it);
     }
+    registry().splitExtents.erase({range.address, range.bytes});
 }
 
 namespace {
@@ -470,6 +477,11 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
         const bool last = !replacement.retainsAllocation(range);
         apply(reinterpret_cast<const void*>(cursor), pieceEnd - cursor, reinterpret_cast<const void*>(range.allocationAddress), last);
         replacement.commit();
+        if (last) {
+            registry().splitExtents.erase({range.allocationAddress, range.allocationBytes});
+        } else {
+            registry().splitExtents.emplace(range.allocationAddress, range.allocationBytes);
+        }
         any = true;
         cursor = pieceEnd;
     }
@@ -479,10 +491,91 @@ void GuestAllocationsUnmap_nid_postfix(void* mutation, const void* pointer, std:
 Lease GuestAllocationsAcquire_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     Lease result;
+    result.reserve(registry().ranges.size());
     for (const auto& [address, range] : registry().ranges) {
         if (range->readable && range->bytes != 0) result.push_back(range);
     }
     return result;
+}
+
+bool GuestAllocationsQuery_nid_postfix(std::uintptr_t address, bool findNext, Range* out) {
+    if (out == nullptr) return false;
+    std::lock_guard lock(registry().mutex);
+    const auto& ranges = registry().ranges;
+    if (ranges.empty()) return false;
+
+    // Return the lowest-key readable sub-range belonging to (allocAddr, allocBytes), preserving
+    // the exact fallback protection selected by the original key-order lease scan.
+    const auto firstReadableOf = [&ranges](std::uint64_t allocAddr, std::size_t allocBytes) -> const Range* {
+        const auto allocEnd = allocAddr + allocBytes;
+        for (auto cur = ranges.lower_bound(allocAddr); cur != ranges.end() && cur->first < allocEnd; ++cur) {
+            const auto& r = *cur->second;
+            if (r.allocationAddress == allocAddr && r.allocationBytes == allocBytes &&
+                r.readable && r.bytes != 0) {
+                return &r;
+            }
+        }
+        return nullptr;
+    };
+
+    const auto& splitExtents = registry().splitExtents;
+    const auto it = ranges.upper_bound(address);
+
+    const Range* best = nullptr;
+    if (it != ranges.begin()) {
+        const auto& prev = *std::prev(it)->second;
+        if (address >= prev.allocationAddress &&
+            address < prev.allocationAddress + prev.allocationBytes) {
+            best = firstReadableOf(prev.allocationAddress, prev.allocationBytes);
+            if (best != nullptr && splitExtents.empty()) {
+                *out = *best;
+                return true;
+            }
+        }
+    }
+
+    // If any allocation was partially unmapped, its original extent may enclose other ranges
+    // placed inside its holes. Check all split extents covering `address` and keep the candidate
+    // with the lowest first-readable range key (matching the original key-order lease scan).
+    for (const auto& [allocAddr, allocBytes] : splitExtents) {
+        if (allocAddr > address) break;
+        if (address < allocAddr + allocBytes) {
+            if (const Range* cand = firstReadableOf(allocAddr, allocBytes)) {
+                if (best == nullptr || cand->address < best->address) best = cand;
+            }
+        }
+    }
+    if (best != nullptr) {
+        *out = *best;
+        return true;
+    }
+
+    if (!findNext) return false;
+
+    for (auto fwd = it; fwd != ranges.end(); ++fwd) {
+        const auto& r = *fwd->second;
+        if (r.readable && r.bytes != 0 && r.allocationAddress > address) {
+            best = &r;
+            break;
+        }
+    }
+    if (!splitExtents.empty()) {
+        const auto seStart = splitExtents.upper_bound({address, std::numeric_limits<std::size_t>::max()});
+        for (auto se = seStart; se != splitExtents.end(); ++se) {
+            if (best != nullptr && se->first > best->allocationAddress) break;
+            if (const Range* cand = firstReadableOf(se->first, se->second)) {
+                if (best == nullptr || se->first < best->allocationAddress ||
+                    (se->first == best->allocationAddress && cand->address < best->address)) {
+                    best = cand;
+                }
+            }
+        }
+    }
+    if (best != nullptr) {
+        *out = *best;
+        return true;
+    }
+    return false;
 }
 
 }
