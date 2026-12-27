@@ -32,10 +32,11 @@ struct PthreadMutexPrivate {
     RytyThreads::AddressMutex _mtx;
     MutexType _type;
     bool _adaptive = false; // PERF-GTS-269
-    std::atomic<std::thread::id> _owner;
+    // PERF-RT-177: 0 = unowned, else RytyThreads::CurrentOwnerId().
+    std::atomic<std::uint64_t> _owner;
     int _count;
 
-    PthreadMutexPrivate() : _type(MutexType::Normal), _owner(std::thread::id{}), _count(0) {}
+    PthreadMutexPrivate() : _type(MutexType::Normal), _owner(0), _count(0) {}
 };
 
 struct PthreadRwlockattrPrivate {
