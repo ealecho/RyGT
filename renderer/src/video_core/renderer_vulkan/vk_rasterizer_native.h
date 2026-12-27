@@ -3689,29 +3689,8 @@ private:
     /// per-frame shadow-tile / depth-twin transfer staging buffers.
     Native::RetiredSnapshotPool<Native::Rhi::Buffer, 32ull * 1024 * 1024> hull_lds_pool;
     Native::RetiredSnapshotPool<Native::Rhi::Buffer, 32ull * 1024 * 1024> transfer_staging_pool;
-    void RetireStreamPools(Stream& s, u64 tick) {
-        const u64 completed = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
-        for (auto& snapshot : s.pooled_snapshots) { // PERF-GT7-007
-            if (!snapshot_pool.Retire(snapshot, tick, completed)) s.keep.push_back(std::move(snapshot));
-        }
-        s.pooled_snapshots.clear();
-        for (auto& scratch : s.pooled_hull_lds) {
-            if (!hull_lds_pool.Retire(scratch, tick, completed)) s.keep.push_back(std::move(scratch));
-        }
-        s.pooled_hull_lds.clear();
-        for (auto& staging : s.pooled_transfer_staging) {
-            if (!transfer_staging_pool.Retire(staging, tick, completed)) s.keep.push_back(std::move(staging));
-        }
-        s.pooled_transfer_staging.clear();
-    }
-    void TrimCompletedScratchPools() {
-        auto* sem = r.scheduler.GetWorkSemaphore();
-        sem->Refresh();
-        const u64 completed = sem->KnownGpuTick();
-        if (hull_lds_pool.TrimCompleted(completed) + transfer_staging_pool.TrimCompleted(completed) > 0) {
-            device->Collect();
-        }
-    }
+    void RetireStreamPools(Stream& s, u64 tick);
+    void TrimCompletedScratchPools();
     Native::RetiredWritebackPlans retired_writeback_plans;
     PipelineOwnerRetirement retired_pipeline_owners;
     std::deque<Chunk> retiring_chunks;
