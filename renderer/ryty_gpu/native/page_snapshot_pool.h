@@ -15,6 +15,8 @@ namespace Detail {
 // Lock-free, ABA-free, VEH-reentrant-safe pool of 4 KB page snapshot buffers.
 // Fixed-size atomic slot array avoids heap lock contention (RtlAllocateHeap) inside the Windows
 // VEH write-fault handler while bounding retained memory to kSlots * 4 KB (2 MB).
+// Falls back to `new PageSnapshotData()` when all probed slots are empty (cold start or >512
+// concurrent live snapshots).
 class PageSnapshotSlotPool {
 public:
     static constexpr std::size_t kSlots = 512;
@@ -22,29 +24,20 @@ public:
 
     PageSnapshotSlotPool() = default;
 
-    ~PageSnapshotSlotPool() {
-        alive.store(false, std::memory_order_release);
-        for (auto& slot : slots) {
-            delete slot.exchange(nullptr, std::memory_order_acq_rel);
-        }
-    }
-
     PageSnapshotData* Acquire() {
-        if (alive.load(std::memory_order_acquire)) {
-            std::size_t& cursor = ThreadCursor();
-            const std::size_t start = cursor;
-            for (std::size_t i = 0; i < kProbeCount; ++i) {
-                const std::size_t idx = (start + i) & (kSlots - 1);
-                auto& slot = slots[idx];
-                if (slot.load(std::memory_order_relaxed) != nullptr) {
-                    if (auto* page = slot.exchange(nullptr, std::memory_order_acquire)) {
-                        cursor = idx;
-                        return page;
-                    }
+        std::size_t& cursor = ThreadCursor();
+        const std::size_t start = cursor;
+        for (std::size_t i = 0; i < kProbeCount; ++i) {
+            const std::size_t idx = (start + i) & (kSlots - 1);
+            auto& slot = slots[idx];
+            if (slot.load(std::memory_order_relaxed) != nullptr) {
+                if (auto* page = slot.exchange(nullptr, std::memory_order_acquire)) {
+                    cursor = idx;
+                    return page;
                 }
             }
-            cursor = (start + kProbeCount) & (kSlots - 1);
         }
+        cursor = (start + kProbeCount) & (kSlots - 1);
         return new PageSnapshotData();
     }
 
@@ -52,35 +45,28 @@ public:
         if (!page) {
             return;
         }
-        if (alive.load(std::memory_order_acquire)) {
-            std::size_t& cursor = ThreadCursor();
-            const std::size_t start = cursor;
-            for (std::size_t i = 0; i < kProbeCount; ++i) {
-                const std::size_t idx = (start + i) & (kSlots - 1);
-                auto& slot = slots[idx];
-                PageSnapshotData* expected = nullptr;
-                if (slot.load(std::memory_order_relaxed) == nullptr &&
-                    slot.compare_exchange_strong(expected, page, std::memory_order_release,
-                                                 std::memory_order_relaxed)) {
-                    // Re-check liveness in case destruction raced with our store.
-                    if (!alive.load(std::memory_order_acquire)) {
-                        if (auto* leaked = slot.exchange(nullptr, std::memory_order_acq_rel)) {
-                            delete leaked;
-                        }
-                    } else {
-                        cursor = idx;
-                    }
-                    return;
-                }
+        std::size_t& cursor = ThreadCursor();
+        const std::size_t start = cursor;
+        for (std::size_t i = 0; i < kProbeCount; ++i) {
+            const std::size_t idx = (start + i) & (kSlots - 1);
+            auto& slot = slots[idx];
+            PageSnapshotData* expected = nullptr;
+            if (slot.load(std::memory_order_relaxed) == nullptr &&
+                slot.compare_exchange_strong(expected, page, std::memory_order_release,
+                                             std::memory_order_relaxed)) {
+                cursor = idx;
+                return;
             }
-            cursor = (start + kProbeCount) & (kSlots - 1);
         }
+        cursor = (start + kProbeCount) & (kSlots - 1);
         delete page;
     }
 
+    // Immortal singleton avoids static destruction order inversion when global objects
+    // (such as Presenter -> Rasterizer -> NativeRenderer) release snapshots at process exit.
     static PageSnapshotSlotPool& Instance() {
-        static PageSnapshotSlotPool pool;
-        return pool;
+        static auto* pool = new PageSnapshotSlotPool();
+        return *pool;
     }
 
 private:
@@ -94,7 +80,6 @@ private:
         return cursor;
     }
 
-    std::atomic<bool> alive{true};
     std::array<std::atomic<PageSnapshotData*>, kSlots> slots{};
 };
 

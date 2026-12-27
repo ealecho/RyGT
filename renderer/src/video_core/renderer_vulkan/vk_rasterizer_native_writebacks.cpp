@@ -911,6 +911,9 @@ bool NativeRenderer::RelieveDeviceMemory() {
     if (current > 1) {
         r.scheduler.Wait(current - 1); // the last submitted tick: no flush
     }
+    const u64 completed = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
+    hull_lds_pool.TrimCompleted(completed);
+    transfer_staging_pool.TrimCompleted(completed);
     device->Collect();
     return true;
 }
