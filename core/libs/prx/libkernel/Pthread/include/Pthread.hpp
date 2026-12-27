@@ -32,10 +32,11 @@ struct PthreadMutexPrivate {
     RytyThreads::AddressMutex _mtx;
     MutexType _type;
     bool _adaptive = false; // PERF-GTS-269
-    std::atomic<std::thread::id> _owner;
+    // PERF-RT-177: 0 = unowned, else RytyThreads::CurrentOwnerId().
+    std::atomic<std::uint64_t> _owner;
     int _count;
 
-    PthreadMutexPrivate() : _type(MutexType::Normal), _owner(std::thread::id{}), _count(0) {}
+    PthreadMutexPrivate() : _type(MutexType::Normal), _owner(0), _count(0) {}
 };
 
 struct PthreadRwlockattrPrivate {
@@ -43,8 +44,18 @@ struct PthreadRwlockattrPrivate {
 };
 
 struct PthreadRwlockPrivate {
+#ifdef _WIN32
+    // PERF-RT-183: Windows SRWLOCK (pointer-sized, zero kernel handles) + fast TEB owner ID.
+    // _timedMutex / _timedCv are only touched when timed readers/writers actually contend.
+    void* _srw = nullptr;
+    std::atomic<std::uint64_t> _writer{0};
+    std::atomic<std::uint32_t> _timedWaiters{0};
+    std::mutex _timedMutex;
+    TimedWait::Condition _timedCv;
+#else
     std::shared_timed_mutex _lock;
     std::atomic<std::thread::id> _writer;
+#endif
 };
 
 struct PthreadCondattrPrivate {

@@ -1,5 +1,6 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <limits>
 
@@ -15,7 +16,8 @@ namespace TimedWait {
 namespace {
 
 constexpr std::uint64_t YIELD_BELOW_NANOS = 50000ULL;
-constexpr std::uint64_t LEAD_NANOS = 500000ULL;
+// PERF-RT-177: 250 us covers high-res waitable timer wakeup jitter while halving spin-tail burn.
+constexpr std::uint64_t LEAD_NANOS = 250000ULL;
 
 #ifdef _WIN32
 
@@ -66,6 +68,9 @@ struct Waiter {
     Waiter* previous = nullptr;
     Waiter* next = nullptr;
     bool queued = false;
+    // PERF-RT-177: user-space signal flag polled during the spin tail instead of invoking
+    // WaitForSingleObject(event, 0) in a tight loop.
+    std::atomic<bool> signaled{false};
     DWORD thread_id = GetCurrentThreadId();
 
     ~Waiter() {
@@ -96,8 +101,12 @@ bool EventSet(HANDLE event, DWORD milliseconds) {
 
 bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
     for (;;) {
+        if (waiter->signaled.load(std::memory_order_acquire)) {
+            WaitForSingleObject(waiter->event, INFINITE);
+            return true;
+        }
         const std::uint64_t now = NowNanos();
-        if (now >= deadlineNanos) return EventSet(waiter->event, 0);
+        if (now >= deadlineNanos) return false;
         const std::uint64_t remaining = deadlineNanos - now;
         if (remaining > LEAD_NANOS) {
             const std::uint64_t bulk = remaining - LEAD_NANOS;
@@ -111,7 +120,6 @@ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
             if (EventSet(waiter->event, WholeMilliseconds(bulk))) return true;
             continue;
         }
-        if (EventSet(waiter->event, 0)) return true;
         YieldProcessor();
     }
 }
@@ -121,6 +129,7 @@ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
 Waiter* Condition::enqueue() {
     Waiter* waiter = ThisThreadWaiter();
     std::lock_guard lock(queueLock);
+    waiter->signaled.store(false, std::memory_order_relaxed);
     waiter->queued = true;
     waiter->next = nullptr;
     waiter->previous = tail;
@@ -151,7 +160,7 @@ bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
         unlink(waiter);
         return false;
     }
-    EventSet(waiter->event, 0);
+    WaitForSingleObject(waiter->event, INFINITE);
     return true;
 }
 
@@ -164,6 +173,7 @@ void Condition::NotifyOne() {
     Waiter* waiter = head;
     if (!waiter) return;
     unlink(waiter);
+    waiter->signaled.store(true, std::memory_order_release);
     SetEvent(waiter->event);
 }
 
@@ -173,6 +183,7 @@ bool Condition::NotifyThread(std::uint32_t thread_id) {
     for (Waiter* waiter = head; waiter; waiter = waiter->next) {
         if (waiter->thread_id != thread_id) continue;
         unlink(waiter);
+        waiter->signaled.store(true, std::memory_order_release);
         SetEvent(waiter->event);
         return true;
     }
@@ -187,6 +198,7 @@ void Condition::NotifyAll() {
     std::lock_guard lock(queueLock);
     while (Waiter* waiter = head) {
         unlink(waiter);
+        waiter->signaled.store(true, std::memory_order_release);
         SetEvent(waiter->event);
     }
 }

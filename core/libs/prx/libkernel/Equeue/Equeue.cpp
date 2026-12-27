@@ -5,11 +5,12 @@
 #include <chrono>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <unordered_map>
 
 static std::unordered_map<KernelEqueue, KernelEqueueRef> g_equeues;
-static std::mutex g_equeueMutex;
+static std::shared_mutex g_equeueMutex;
 static uint64_t g_nextEqueue = 1;
 
 extern "C" {
@@ -41,6 +42,7 @@ void KernelEqueuePrivate::Close() {
         }
     }
     m_events.clear();
+    m_timerCount = 0;
     m_cond.NotifyAll();
 }
 
@@ -73,7 +75,9 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
     }
-    TriggerExpiredTimers(MonotonicNs());
+    if (m_timerCount != 0) {
+        TriggerExpiredTimers(MonotonicNs());
+    }
     int ret = 0;
     for (auto it = m_events.begin(); it != m_events.end();) {
         auto& e = *it;
@@ -103,7 +107,14 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
                 break;
             }
         }
-        it = erase ? m_events.erase(it) : std::next(it);
+        if (erase) {
+            if (it->deadlineNs != 0) {
+                --m_timerCount;
+            }
+            it = m_events.erase(it);
+        } else {
+            it = std::next(it);
+        }
         if (ret >= num) {
             break;
         }
@@ -116,9 +127,11 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
     }
-    const std::uint64_t deadline = TimedWait::DeadlineNanos(micros);
+    const std::uint64_t deadline = micros != 0 ? TimedWait::DeadlineNanos(micros) : 0;
     for (;;) {
-        TriggerExpiredTimers(MonotonicNs());
+        if (m_timerCount != 0) {
+            TriggerExpiredTimers(MonotonicNs());
+        }
         int ret = 0;
         for (auto it = m_events.begin(); it != m_events.end() && ret < num;) {
             auto& e = *it;
@@ -148,7 +161,14 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
                     break;
                 }
             }
-            it = erase ? m_events.erase(it) : std::next(it);
+            if (erase) {
+                if (it->deadlineNs != 0) {
+                    --m_timerCount;
+                }
+                it = m_events.erase(it);
+            } else {
+                it = std::next(it);
+            }
         }
         if (ret != 0) {
             return ret;
@@ -159,14 +179,14 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
         if (micros == 0) {
             // No timeout, but a timer may still be due (logiWheel's report timer waits this way).
             uint32_t timerWait = 0;
-            if (NextTimerWaitMicros(MonotonicNs(), &timerWait)) {
+            if (m_timerCount != 0 && NextTimerWaitMicros(MonotonicNs(), &timerWait)) {
                 m_cond.WaitUntil(lock, TimedWait::NowNanos() + static_cast<std::uint64_t>(timerWait) * 1000ULL);
             } else {
                 m_cond.Wait(lock);
             }
         } else {
             uint32_t timerWait = 0;
-            const bool hasTimer = NextTimerWaitMicros(MonotonicNs(), &timerWait);
+            const bool hasTimer = m_timerCount != 0 && NextTimerWaitMicros(MonotonicNs(), &timerWait);
             const std::uint64_t now = TimedWait::NowNanos();
             if (now >= deadline) {
                 return 0;
@@ -178,49 +198,62 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
 }
 
 int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
-    std::unique_lock lock(m_mutex);
-    if (m_closed) {
-        return SCE_KERNEL_ERROR_EBADF;
-    }
-    auto it = std::find_if(m_events.begin(), m_events.end(),
-        [ident = event.event.ident, filter = event.event.filter](const auto& e) {
-            return e.event.ident == ident && e.event.filter == filter;
+    {
+        std::unique_lock lock(m_mutex);
+        if (m_closed) {
+            return SCE_KERNEL_ERROR_EBADF;
         }
-    );
-    if (it != m_events.end()) {
-        it->deadlineNs = event.deadlineNs;
-        it->event.udata = event.event.udata;
-        if (event.event.filter == EVFILT_TIMER) {
-            it->filter.data = event.filter.data;
-            it->triggered = false;
+        auto it = std::find_if(m_events.begin(), m_events.end(),
+            [ident = event.event.ident, filter = event.event.filter](const auto& e) {
+                return e.event.ident == ident && e.event.filter == filter;
+            }
+        );
+        if (it != m_events.end()) {
+            const bool hadTimer = it->deadlineNs != 0;
+            const bool hasTimer = event.deadlineNs != 0;
+            if (hadTimer != hasTimer) {
+                if (hasTimer) ++m_timerCount;
+                else --m_timerCount;
+            }
+            it->deadlineNs = event.deadlineNs;
+            it->event.udata = event.event.udata;
+            if (event.event.filter == EVFILT_TIMER) {
+                it->filter.data = event.filter.data;
+                it->triggered = false;
+            }
+            for (auto& pending : it->pendingEvents) {
+                pending.udata = event.event.udata;
+            }
+        } else {
+            if (event.deadlineNs != 0) {
+                ++m_timerCount;
+            }
+            m_events.push_back(event);
         }
-        for (auto& pending : it->pendingEvents) {
-            pending.udata = event.event.udata;
-        }
-    } else {
-        m_events.push_back(event);
     }
     m_cond.NotifyOne();
     return EQUEUE_OK;
 }
 
 int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* triggerData) {
-    std::unique_lock lock(m_mutex);
-    if (m_closed) {
-        return SCE_KERNEL_ERROR_EBADF;
-    }
-    auto it = std::find_if(m_events.begin(), m_events.end(),
-        [ident, filter](const auto& e) {
-            return e.event.ident == ident && e.event.filter == filter;
+    {
+        std::unique_lock lock(m_mutex);
+        if (m_closed) {
+            return SCE_KERNEL_ERROR_EBADF;
         }
-    );
-    if (it == m_events.end()) {
-        return SCE_KERNEL_ERROR_ENOENT;
-    }
-    if (it->filter.triggerFunc != nullptr) {
-        it->filter.triggerFunc(&*it, triggerData);
-    } else {
-        it->triggered = true;
+        auto it = std::find_if(m_events.begin(), m_events.end(),
+            [ident, filter](const auto& e) {
+                return e.event.ident == ident && e.event.filter == filter;
+            }
+        );
+        if (it == m_events.end()) {
+            return SCE_KERNEL_ERROR_ENOENT;
+        }
+        if (it->filter.triggerFunc != nullptr) {
+            it->filter.triggerFunc(&*it, triggerData);
+        } else {
+            it->triggered = true;
+        }
     }
     m_cond.NotifyOne();
     return EQUEUE_OK;
@@ -243,6 +276,9 @@ int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter) {
         auto owner = it->filter.owner;
         it->filter.deleteEventFunc(m_handle, &*it);
     }
+    if (it->deadlineNs != 0) {
+        --m_timerCount;
+    }
     m_events.erase(it);
     return EQUEUE_OK;
 }
@@ -251,7 +287,7 @@ KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq) {
     if (eq == 0) {
         return {};
     }
-    std::unique_lock lock(g_equeueMutex);
+    std::shared_lock lock(g_equeueMutex);
     auto it = g_equeues.find(eq);
     return it != g_equeues.end() ? it->second : KernelEqueueRef{};
 }
@@ -331,7 +367,8 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     if (num < 1 || out == nullptr) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceEnabled = (timo == nullptr || *timo != 0) && KernelWaitTraceNeeded();
+    const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (timo == nullptr) {
         *out = owner->WaitForEvents(ev, num, 0);
     } else if (*timo == 0) {
@@ -339,7 +376,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     } else {
         *out = owner->WaitForEvents(ev, num, *timo);
     }
-    if (timo == nullptr || *timo != 0) {
+    if (traceEnabled) {
         KernelTraceWait_nid_postfix("equeue", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), *out == 0);
     }
     if (*out > 0 && KernelDiagEnabled()) {

@@ -97,7 +97,7 @@ int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
     if (ef->_deleted) return SCE_KERNEL_ERROR_ESRCH;
     ef->_pattern |= bit_pattern;
     if (TraceSync()) std::fprintf(stderr, "[evf] set %p '%s' |=0x%llx -> 0x%llx\n", static_cast<void*>(ef), ef->_name.c_str(), static_cast<unsigned long long>(bit_pattern), static_cast<unsigned long long>(ef->_pattern));
-    ef->_changed.NotifyAll();
+    if (ef->_waiters != 0) ef->_changed.NotifyAll();
     return SCE_OK;
 }
 
@@ -116,7 +116,7 @@ int APS5_VABI sceKernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern,
     if (num_wait_threads) *num_wait_threads = ef->_waiters;
     ef->_pattern = set_pattern;
     ++ef->_cancelGeneration;
-    ef->_changed.NotifyAll();
+    if (ef->_waiters != 0) ef->_changed.NotifyAll();
     return SCE_OK;
 }
 
@@ -145,7 +145,8 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     const auto released = [&] { return ef->_deleted || ef->_cancelGeneration != generation || IsSatisfied(ef->_pattern, bit_pattern, wait_mode); };
     ++ef->_waiters;
     bool timedOut = false;
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceEnabled = KernelWaitTraceNeeded();
+    const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (timeout) {
         const std::uint64_t deadline = TimedWait::DeadlineNanos(*timeout);
         timedOut = !ef->_changed.WaitUntil(lock, deadline, released);
@@ -153,7 +154,9 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     } else {
         ef->_changed.Wait(lock, released);
     }
-    KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
+    if (traceEnabled) {
+        KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
+    }
     --ef->_waiters;
     if (ef->_deleted) {
         const bool last = ef->_waiters == 0;

@@ -56,6 +56,7 @@
 #include "common/types.h"
 #include "video_core/renderer_vulkan/binding_command_memo.h"
 #include "ryty_gpu/native/same_texel.h"
+#include "ryty_gpu/native/page_snapshot_pool.h"
 #include "ryty_gpu/native/retired_snapshot_pool.h"
 #include "ryty_gpu/native/poll_stride.h"
 #include "ryty_gpu/native/writeback_plan.h"
@@ -662,6 +663,10 @@ private:
         std::vector<std::shared_ptr<void>> writeback_plan_leases;
         /// PERF-GT7-007: FIX-203 copies this list reads, back to the pool when it ran.
         std::vector<std::unique_ptr<Native::Rhi::Buffer>> pooled_snapshots;
+        /// PERF-SGT-524: hull LDS scratch and shadow-tile/depth-twin transfer buffers,
+        /// returned to their pools once this submission retires.
+        std::vector<std::unique_ptr<Native::Rhi::Buffer>> pooled_hull_lds;
+        std::vector<std::unique_ptr<Native::Rhi::Buffer>> pooled_transfer_staging;
         std::vector<std::shared_ptr<Native::RememberedFillReceipt>> remembered_fill_receipts;
         u32 commands = 0;
         std::unique_ptr<GpuTiming> gpu_timing; ///< DIAG-GT7-001
@@ -1072,7 +1077,7 @@ private:
     u64 region_writes_sorted = 0; ///< FEAT-SGT-094: times SortRegionWrites had any
     /// FIX-173: region pages as guest memory held them before the CPU's first write since they
     /// were last copied in (taken at the write fault; guarded by region_dirty_mutex).
-    tsl::robin_map<VAddr, std::unique_ptr<std::array<u8, 4096>>, Common::AddressHash> page_snapshots; // PERF-GT7-721
+    tsl::robin_map<VAddr, Native::PageSnapshotPtr, Common::AddressHash> page_snapshots; // PERF-GT7-721
     std::atomic<u64> snapshots_taken{0}; ///< PERF-SGT-473: raised with each, before its page opens
     std::unordered_map<VAddr, u64> cpu_recent_pages; ///< under region_dirty_mutex
     std::unordered_set<VAddr> ahead_pages; ///< under region_dirty_mutex
@@ -3680,6 +3685,33 @@ private:
     std::vector<Chunk> free_chunks;
     size_t free_chunks_low = 0; // FIX-GT7-046: the fewest free since the last trim
     Native::RetiredSnapshotPool<Native::Rhi::Buffer> snapshot_pool;
+    /// PERF-SGT-524: bounded 32 MB DeviceLocal pools for per-draw hull LDS scratch and
+    /// per-frame shadow-tile / depth-twin transfer staging buffers.
+    Native::RetiredSnapshotPool<Native::Rhi::Buffer, 32ull * 1024 * 1024> hull_lds_pool;
+    Native::RetiredSnapshotPool<Native::Rhi::Buffer, 32ull * 1024 * 1024> transfer_staging_pool;
+    void RetireStreamPools(Stream& s, u64 tick) {
+        const u64 completed = r.scheduler.GetWorkSemaphore()->KnownGpuTick();
+        for (auto& snapshot : s.pooled_snapshots) { // PERF-GT7-007
+            if (!snapshot_pool.Retire(snapshot, tick, completed)) s.keep.push_back(std::move(snapshot));
+        }
+        s.pooled_snapshots.clear();
+        for (auto& scratch : s.pooled_hull_lds) {
+            if (!hull_lds_pool.Retire(scratch, tick, completed)) s.keep.push_back(std::move(scratch));
+        }
+        s.pooled_hull_lds.clear();
+        for (auto& staging : s.pooled_transfer_staging) {
+            if (!transfer_staging_pool.Retire(staging, tick, completed)) s.keep.push_back(std::move(staging));
+        }
+        s.pooled_transfer_staging.clear();
+    }
+    void TrimCompletedScratchPools() {
+        auto* sem = r.scheduler.GetWorkSemaphore();
+        sem->Refresh();
+        const u64 completed = sem->KnownGpuTick();
+        if (hull_lds_pool.TrimCompleted(completed) + transfer_staging_pool.TrimCompleted(completed) > 0) {
+            device->Collect();
+        }
+    }
     Native::RetiredWritebackPlans retired_writeback_plans;
     PipelineOwnerRetirement retired_pipeline_owners;
     std::deque<Chunk> retiring_chunks;
