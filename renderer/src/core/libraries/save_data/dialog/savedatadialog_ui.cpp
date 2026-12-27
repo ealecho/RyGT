@@ -333,6 +333,7 @@ SaveDialogUi::~SaveDialogUi() {
 
 SaveDialogUi::SaveDialogUi(SaveDialogUi&& other) noexcept
     : Layer(other), state(other.state), status(other.status), result(other.result) {
+    RemoveLayer(&other);
     std::scoped_lock lock(draw_mutex, other.draw_mutex);
     other.state = nullptr;
     other.status = nullptr;
@@ -344,6 +345,11 @@ SaveDialogUi::SaveDialogUi(SaveDialogUi&& other) noexcept
 }
 
 SaveDialogUi& SaveDialogUi::operator=(SaveDialogUi&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    RemoveLayer(this);
+    RemoveLayer(&other);
     std::scoped_lock lock(draw_mutex, other.draw_mutex);
     using std::swap;
     state = other.state;
@@ -360,18 +366,20 @@ SaveDialogUi& SaveDialogUi::operator=(SaveDialogUi&& other) noexcept {
 }
 
 void SaveDialogUi::Finish(ButtonId buttonId, Result r) {
-    std::unique_lock lock(draw_mutex);
-    if (result) {
-        result->mode = this->state->mode;
-        result->result = r;
-        result->button_id = buttonId;
-        result->user_data = this->state->user_data;
-        if (state && state->mode != SaveDataDialogMode::LIST && !state->save_list.empty()) {
-            result->dir_name = state->save_list.front().dir_name;
+    {
+        std::unique_lock lock(draw_mutex);
+        if (result) {
+            result->mode = this->state->mode;
+            result->result = r;
+            result->button_id = buttonId;
+            result->user_data = this->state->user_data;
+            if (state && state->mode != SaveDataDialogMode::LIST && !state->save_list.empty()) {
+                result->dir_name = state->save_list.front().dir_name;
+            }
         }
-    }
-    if (status) {
-        *status = Status::FINISHED;
+        if (status) {
+            *status = Status::FINISHED;
+        }
     }
     RemoveLayer(this);
 }
