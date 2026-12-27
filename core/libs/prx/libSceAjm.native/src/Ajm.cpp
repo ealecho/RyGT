@@ -320,11 +320,18 @@ void WriteRunSideband(const JobHeader& job, const Instance& instance, std::int32
 
 void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {
     const AjmInputView input = AjmPrepareInput(inputs, job.inputCount, instance.inputScratch);
+    const auto channels = static_cast<std::size_t>(instance.info.channels);
+    const auto encoding = PcmEncoding(instance);
+    if (input.overflow) {
+        WriteRunSideband(job, instance, AJM_RESULT_INVALID_PARAMETER, 0, 0, 0,
+                         SidebandFormat{static_cast<std::uint32_t>(channels), ChannelMask(channels),
+                                        static_cast<std::uint32_t>(instance.info.samplingRate),
+                                        encoding, 0, 0});
+        return;
+    }
     PcmOutputs pcmOutputs(outputs, job.outputCount);
 
-    const auto channels = static_cast<std::size_t>(instance.info.channels);
     const auto frameSamples = static_cast<std::size_t>(instance.info.frameSamples);
-    const auto encoding = PcmEncoding(instance);
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
     const std::size_t frameBytes = frameSamples * channels * sampleBytes;
     if (instance.pcmScratch.size() < frameBytes) {
@@ -439,8 +446,14 @@ void OpenMp3(Instance& instance) {
 void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {
     // Keep AV_INPUT_BUFFER_PADDING_SIZE zeroed tail bytes for FFmpeg's bitstream reader.
     const AjmInputView input = AjmPrepareInput(inputs, job.inputCount, instance.inputScratch, AV_INPUT_BUFFER_PADDING_SIZE);
-    PcmOutputs pcmOutputs(outputs, job.outputCount);
     const auto encoding = PcmEncoding(instance);
+    if (input.overflow) {
+        WriteRunSideband(job, instance, AJM_RESULT_INVALID_PARAMETER, 0, 0, 0,
+                         SidebandFormat{instance.mp3Channels, ChannelMask(instance.mp3Channels),
+                                        instance.mp3SampleRate, encoding, instance.mp3Bitrate, 0});
+        return;
+    }
+    PcmOutputs pcmOutputs(outputs, job.outputCount);
     if (encoding > 2) throw std::runtime_error("AJM MP3: PCM encoding " + std::to_string(encoding) + " is not implemented");
     const std::size_t sampleBytes = encoding == 0 ? sizeof(std::int16_t) : sizeof(std::int32_t);
     AVPacket* packet = instance.mp3Packet;

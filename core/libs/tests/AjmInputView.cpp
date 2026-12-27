@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -73,6 +74,31 @@ void TestEmptyInputs() {
     CHECK(AjmPrepareInput(&empty, 1, scratch, 8).size == 0);
 }
 
+void TestOverflowRejected() {
+    std::uint8_t dummy[1] = {0};
+    std::vector<std::uint8_t> scratch = {0x11, 0x22};
+    constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+
+    // Multi-buffer sum wrapping size_t.
+    AjmBuffer multiOverflow[2] = {
+        {dummy, kMax - 8},
+        {dummy, 16},
+    };
+    const auto multiView = AjmPrepareInput(multiOverflow, 2, scratch, 0);
+    CHECK(multiView.overflow);
+    CHECK(multiView.data == nullptr);
+    CHECK(multiView.size == 0);
+    CHECK(scratch.size() == 2);
+
+    // Single descriptor near SIZE_MAX with nonzero tailPadding wrapping size_t.
+    AjmBuffer padOverflow{dummy, kMax - 8};
+    const auto padView = AjmPrepareInput(&padOverflow, 1, scratch, 64);
+    CHECK(padView.overflow);
+    CHECK(padView.data == nullptr);
+    CHECK(padView.size == 0);
+    CHECK(scratch.size() == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -80,6 +106,7 @@ int main() {
     TestMultiBufferAndScratchReuse();
     TestTailPaddingZeroed();
     TestEmptyInputs();
+    TestOverflowRejected();
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);
         return 1;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "SceTypes.hpp"
@@ -12,6 +13,7 @@
 struct AjmInputView {
     const std::uint8_t* data = nullptr;
     std::size_t size = 0;
+    bool overflow = false;
 };
 
 inline AjmInputView AjmPrepareInput(
@@ -26,17 +28,24 @@ inline AjmInputView AjmPrepareInput(
         if (inputs[0].ptr == nullptr || inputs[0].size == 0) {
             return {};
         }
-        return {static_cast<const std::uint8_t*>(inputs[0].ptr), inputs[0].size};
+        return {static_cast<const std::uint8_t*>(inputs[0].ptr), inputs[0].size, false};
     }
 
+    constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::max();
     std::size_t total = 0;
     for (std::uint32_t i = 0; i < inputCount; ++i) {
         if (inputs[i].ptr != nullptr && inputs[i].size != 0) {
+            if (inputs[i].size > kMaxSize - total) {
+                return {nullptr, 0, true};
+            }
             total += inputs[i].size;
         }
     }
     if (total == 0) {
         return {};
+    }
+    if (tailPadding > kMaxSize - total || total + tailPadding > scratch.max_size()) {
+        return {nullptr, 0, true};
     }
 
     scratch.resize(total + tailPadding);
@@ -50,7 +59,7 @@ inline AjmInputView AjmPrepareInput(
     if (tailPadding > 0) {
         std::memset(scratch.data() + total, 0, tailPadding);
     }
-    return {scratch.data(), total};
+    return {scratch.data(), total, false};
 }
 
 #endif
