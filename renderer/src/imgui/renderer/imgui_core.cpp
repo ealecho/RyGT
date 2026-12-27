@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <cstdint>
+#include <thread>
 #include <SDL3/SDL_events.h>
 #include <imgui.h>
 
@@ -34,6 +36,9 @@ static std::vector<ImGui::Layer*> layers;
 // frames.
 static std::deque<std::pair<bool, ImGui::Layer*>> change_layers{};
 static std::mutex change_layers_mutex{};
+static std::condition_variable layers_render_cv{};
+static ImGui::Layer* drawing_layer = nullptr;
+static std::thread::id render_thread_id{};
 
 static ImGuiID dock_id;
 static std::atomic<std::uint32_t> force_gamepad_input_capture_count{0};
@@ -221,19 +226,31 @@ bool ProcessEvent(SDL_Event* event) {
 }
 
 ImGuiID NewFrame(bool is_reusing_frame) {
+    std::vector<ImGui::Layer*> active_layers;
     {
         std::scoped_lock lock{change_layers_mutex};
         while (!change_layers.empty()) {
             const auto [to_be_added, layer] = change_layers.front();
             if (to_be_added) {
-                layers.push_back(layer);
+                if (std::ranges::find(layers, layer) == layers.end()) {
+                    layers.push_back(layer);
+                }
             } else {
                 const auto [begin, end] = std::ranges::remove(layers, layer);
                 layers.erase(begin, end);
             }
             change_layers.pop_front();
         }
+        active_layers = layers;
+        render_thread_id = std::this_thread::get_id();
     }
+
+    struct RenderThreadGuard {
+        ~RenderThreadGuard() {
+            std::scoped_lock lock{change_layers_mutex};
+            render_thread_id = {};
+        }
+    } render_thread_guard;
 
     Sdl::NewFrame(is_reusing_frame);
     ImGui::NewFrame();
@@ -249,7 +266,23 @@ ImGuiID NewFrame(bool is_reusing_frame) {
     ImGuiID dockId = DockSpaceOverViewport(0, GetMainViewport(), flags);
     ImGui::PopStyleColor();
 
-    for (auto* layer : layers) {
+    for (auto* layer : active_layers) {
+        {
+            std::scoped_lock lock{change_layers_mutex};
+            if (std::ranges::find(layers, layer) == layers.end()) {
+                continue;
+            }
+            drawing_layer = layer;
+        }
+        struct DrawingLayerGuard {
+            ~DrawingLayerGuard() {
+                {
+                    std::scoped_lock lock{change_layers_mutex};
+                    drawing_layer = nullptr;
+                }
+                layers_render_cv.notify_all();
+            }
+        } drawing_layer_guard;
         layer->Draw();
     }
 
@@ -298,6 +331,7 @@ void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
 }
 
 bool MustKeepDrawing() {
+    std::scoped_lock lock{change_layers_mutex};
     return std::ranges::any_of(layers, [](Layer* layer) { return layer->ShouldKeepDrawing(); }) ||
            change_layers.size() > 1;
 }
@@ -310,8 +344,14 @@ void Layer::AddLayer(Layer* layer) {
 }
 
 void Layer::RemoveLayer(Layer* layer) {
-    std::scoped_lock lock{change_layers_mutex};
-    change_layers.emplace_back(false, layer);
+    std::unique_lock lock{change_layers_mutex};
+    std::erase_if(change_layers, [layer](const auto& entry) { return entry.second == layer; });
+    std::erase(layers, layer);
+    // Block external callers until any in-flight Draw() of this layer on the presenter thread
+    // returns, so destroying the layer immediately after RemoveLayer cannot cause a use-after-free.
+    if (drawing_layer == layer && render_thread_id != std::this_thread::get_id()) {
+        layers_render_cv.wait(lock, [layer] { return drawing_layer != layer; });
+    }
 }
 
 } // namespace ImGui

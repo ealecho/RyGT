@@ -413,6 +413,7 @@ ImeDialogUi::ImeDialogUi(ImeDialogState* state, OrbisImeDialogStatus* status,
 }
 
 ImeDialogUi::~ImeDialogUi() {
+    RemoveLayer(this);
     std::scoped_lock lock(draw_mutex);
 
     Free();
@@ -473,7 +474,7 @@ ImeDialogUi::ImeDialogUi(ImeDialogUi&& other) noexcept
       nav_layout_selection_initialized(other.nav_layout_selection_initialized),
       kb_alpha_family(other.kb_alpha_family),
       gamepad_input_capture_active(other.gamepad_input_capture_active) {
-
+    RemoveLayer(&other);
     std::scoped_lock lock(draw_mutex, other.draw_mutex);
     other.state = nullptr;
     other.status = nullptr;
@@ -521,6 +522,11 @@ ImeDialogUi::ImeDialogUi(ImeDialogUi&& other) noexcept
 }
 
 ImeDialogUi& ImeDialogUi::operator=(ImeDialogUi&& other) {
+    if (this == &other) {
+        return *this;
+    }
+    RemoveLayer(this);
+    RemoveLayer(&other);
     std::scoped_lock lock(draw_mutex, other.draw_mutex);
     Free();
 
