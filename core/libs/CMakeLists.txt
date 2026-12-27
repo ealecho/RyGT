@@ -190,6 +190,11 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # PERF-RT-182: lock-free ApplicationHeap callback dispatch and idempotent registration.
+    add_test_executable(application_heap_fastpath_tests tests/ApplicationHeapFastpath.cpp
+                        prx/libc/src/ApplicationHeap.cpp)
+    target_include_directories(application_heap_fastpath_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME application_heap_fastpath COMMAND application_heap_fastpath_tests)
     if(WIN32)
         # FIX-RT-081: handle-free mutexes (exclusion, recursion, timeouts, no handles left behind).
         add_test_executable(address_mutex_tests tests/AddressMutex.cpp

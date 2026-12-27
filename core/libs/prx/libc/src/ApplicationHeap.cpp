@@ -1,7 +1,9 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -10,7 +12,6 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
-#include <algorithm>
 
 namespace {
 
@@ -23,8 +24,16 @@ using Realign = void* (APS5_VABI *)(void*, std::size_t, std::size_t);
 using PosixAlign = int (APS5_VABI *)(void**, std::size_t, std::size_t);
 using Initialize = void (APS5_VABI *)();
 
+// PERF-RT-182: heapApi is written once at registration and only becomes invalid on failure or
+// process-exit finalization. Publishing heapState with release/acquire eliminates global heapMutex
+// serialization on every guest malloc/free/realloc/calloc/align across all threads.
+constexpr std::uint8_t kHeapStateUninitialized = 0;
+constexpr std::uint8_t kHeapStateActive = 1;
+constexpr std::uint8_t kHeapStateInactive = 2;
+
 std::mutex heapMutex;
 std::array<void*, 10> heapApi{};
+std::atomic<std::uint8_t> heapState{kHeapStateUninitialized};
 std::once_flag heapInitialization;
 std::exception_ptr heapFailure;
 Initialize heapFinalize = nullptr;
@@ -75,11 +84,19 @@ TValue read(const void* pointer, std::size_t offset) {
 
 template<typename TCallback>
 TCallback callback(std::size_t index) {
+    static_assert(sizeof(TCallback) == sizeof(void*));
+    if (heapState.load(std::memory_order_acquire) == kHeapStateActive) {
+        void* entry = heapApi[index];
+        if (entry != nullptr) {
+            TCallback result;
+            std::memcpy(&result, &entry, sizeof(result));
+            return result;
+        }
+    }
     std::lock_guard lock(heapMutex);
     if (heapFailure) std::rethrow_exception(heapFailure);
     if (heapFinalized) throw std::runtime_error("application heap: allocator has been finalized");
     if (heapApi[index] == nullptr) throw std::runtime_error("application heap: allocator API is not registered");
-    static_assert(sizeof(TCallback) == sizeof(void*));
     TCallback result;
     std::memcpy(&result, &heapApi[index], sizeof(result));
     return result;
@@ -105,6 +122,7 @@ void finalize() {
     if (finalizeCallback != nullptr) finalizeCallback();
     std::lock_guard lock(heapMutex);
     heapFinalized = true;
+    heapState.store(kHeapStateInactive, std::memory_order_release);
 }
 
 }
@@ -123,8 +141,13 @@ void ApplicationHeapRegister_nid_no_patch(void* const* api) {
     std::lock_guard lock(heapMutex);
     if (heapFailure) std::rethrow_exception(heapFailure);
     if (heapFinalized) throw std::runtime_error("application heap: allocator has been finalized");
-    if (heapApi[0] != nullptr && heapApi != replacement) throw std::runtime_error("application heap: cannot replace an active allocator");
+    if (heapApi[0] != nullptr) {
+        if (heapApi != replacement) throw std::runtime_error("application heap: cannot replace an active allocator");
+        // Avoid rewriting heapApi while lock-free readers may be observing heapState == Active.
+        return;
+    }
     heapApi = replacement;
+    heapState.store(kHeapStateActive, std::memory_order_release);
 }
 
 void ApplicationHeapInitialize_nid_no_patch(const void* processParameters) {
@@ -148,6 +171,7 @@ void ApplicationHeapInitialize_nid_no_patch(const void* processParameters) {
         } catch (...) {
             std::lock_guard lock(heapMutex);
             heapFailure = std::current_exception();
+            heapState.store(kHeapStateInactive, std::memory_order_release);
         }
     });
     std::lock_guard lock(heapMutex);
@@ -193,7 +217,11 @@ void* ApplicationHeapRealign_nid_no_patch(void* pointer, std::size_t bytes, std:
     }
     requireAlignment(alignment);
     Realign realign;
-    {
+    if (heapState.load(std::memory_order_acquire) == kHeapStateActive) {
+        void* entry = heapApi[5];
+        if (entry != nullptr) std::memcpy(&realign, &entry, sizeof(realign));
+        else realign = defaultRealign;
+    } else {
         std::lock_guard lock(heapMutex);
         if (heapFailure) std::rethrow_exception(heapFailure);
         if (heapFinalized) throw std::runtime_error("application heap: allocator has been finalized");
