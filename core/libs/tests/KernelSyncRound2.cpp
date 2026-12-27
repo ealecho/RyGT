@@ -10,6 +10,12 @@
 #include <cstdio>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 extern "C" {
 int APS5_VABI scePthreadKeyCreate(PthreadKey* key, pthread_key_destructor_func_t destructor);
@@ -78,13 +84,29 @@ void TestSrwRwlock() {
 
     std::atomic<int> tryRdResult{0};
     std::atomic<int> timedRdResult{0};
+    std::atomic<std::uint64_t> timedWaitCpuUs{0};
     std::thread contender([&] {
         tryRdResult.store(scePthreadRwlockTryrdlock(&rw), std::memory_order_release);
-        timedRdResult.store(scePthreadRwlockTimedrdlock(&rw, 3000), std::memory_order_release);
+#ifdef _WIN32
+        FILETIME create0{}, exit0{}, kernel0{}, user0{};
+        FILETIME create1{}, exit1{}, kernel1{}, user1{};
+        GetThreadTimes(GetCurrentThread(), &create0, &exit0, &kernel0, &user0);
+#endif
+        timedRdResult.store(scePthreadRwlockTimedrdlock(&rw, 60000), std::memory_order_release);
+#ifdef _WIN32
+        GetThreadTimes(GetCurrentThread(), &create1, &exit1, &kernel1, &user1);
+        auto toU64 = [](FILETIME ft) -> std::uint64_t {
+            return (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        };
+        const std::uint64_t cpu100ns = (toU64(kernel1) - toU64(kernel0)) + (toU64(user1) - toU64(user0));
+        timedWaitCpuUs.store(cpu100ns / 10ULL, std::memory_order_release);
+#endif
     });
     contender.join();
     CHECK(tryRdResult.load() == SCE_KERNEL_ERROR_EBUSY);
     CHECK(timedRdResult.load() == SCE_KERNEL_ERROR_ETIMEDOUT);
+    // 60 ms contended timed wait must block rather than busy-spin continuously.
+    CHECK(timedWaitCpuUs.load() < 30000ULL);
 
     // Timed reader wakes promptly when writer unlocks.
     std::atomic<bool> waiterStarted{false};

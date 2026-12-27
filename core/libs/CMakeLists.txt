@@ -199,6 +199,7 @@ if(BUILD_TESTING)
         set_tests_properties(address_mutex PROPERTIES TIMEOUT 60)
         # PERF-RT-183: lock-free TSD key validation and SRWLOCK-backed pthread rwlocks.
         add_test_executable(kernel_sync_round2_tests tests/KernelSyncRound2.cpp
+                            prx/libkernel/Pthread/src/AddressMutex.cpp
                             prx/libkernel/Pthread/src/Tsd.cpp
                             prx/libkernel/Pthread/src/Rwlock.cpp
                             prx/libkernel/Time/TimedWait.cpp)

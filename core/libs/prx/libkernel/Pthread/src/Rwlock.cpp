@@ -57,6 +57,13 @@ static bool TimedAcquireSrw(PthreadRwlockPrivate* lock, KernelUseconds usec, Try
     bool acquired = false;
     {
         std::unique_lock guard(lock->_timedMutex);
+        // Start with a 2 ms slice (well above TimedWait's 500 us LEAD_NANOS so WaitEventUntil
+        // actually blocks on its waitable timer instead of busy-spinning) and back off up to
+        // 64 ms. Normal unlocks wake immediately via _timedCv.NotifyAll(); the bounded slice
+        // only covers the rare window where an unlocker observed _timedWaiters == 0 just before
+        // fetch_add(1).
+        std::uint64_t sliceNs = 2000000ULL;
+        constexpr std::uint64_t kMaxWaitSliceNs = 64000000ULL;
         for (;;) {
             if (tryAcquire()) {
                 acquired = true;
@@ -67,12 +74,11 @@ static bool TimedAcquireSrw(PthreadRwlockPrivate* lock, KernelUseconds usec, Try
                 acquired = tryAcquire();
                 break;
             }
-            // Cap each wait slice at 250 us so the narrow window where an unlocker observed
-            // _timedWaiters == 0 right before fetch_add(1) still wakes promptly without adding
-            // any post-release access (or UAF risk) to the hot Unlock path.
-            constexpr std::uint64_t kMaxWaitSliceNs = 250000ULL;
-            const std::uint64_t stepDeadline = (deadline - now > kMaxWaitSliceNs) ? (now + kMaxWaitSliceNs) : deadline;
+            const std::uint64_t stepDeadline = (deadline - now > sliceNs) ? (now + sliceNs) : deadline;
             lock->_timedCv.WaitUntil(guard, stepDeadline);
+            if (sliceNs < kMaxWaitSliceNs) {
+                sliceNs = (sliceNs * 2ULL < kMaxWaitSliceNs) ? (sliceNs * 2ULL) : kMaxWaitSliceNs;
+            }
         }
     }
     lock->_timedWaiters.fetch_sub(1, std::memory_order_release);
@@ -87,7 +93,15 @@ static bool OwnsWrite(const PthreadRwlockPrivate* lock) {
 extern "C" {
 
 int APS5_VABI scePthreadRwlockDestroy(PthreadRwlock* rwlock) {
-    delete RequireRwlock(rwlock, __func__);
+    auto* lock = RequireRwlock(rwlock, __func__);
+#ifdef _WIN32
+    // Synchronize with any in-flight Unlock that observed _timedWaiters != 0 before releasing the
+    // SRWLOCK and is still calling _timedCv.NotifyAll() under _timedMutex.
+    {
+        std::lock_guard guard(lock->_timedMutex);
+    }
+#endif
+    delete lock;
     *rwlock = nullptr;
     return SCE_OK;
 }
