@@ -1449,10 +1449,18 @@ void NativeRenderer::CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEn
         into.push_back(copy);
         offset += (u64(rect.extent.width) * rect.extent.height * texel + 15) & ~u64{15};
     }
-    auto staging = device->CreateBuffer({.size = offset,
-                                         .usage = Native::Rhi::BufferUsageTransferSrc | Native::Rhi::BufferUsageTransferDst,
-                                         .memory = Native::Rhi::MemoryKind::DeviceLocal,
-                                         .name = "native shadow tile copy"});
+    const u64 pooled_size = Native::PoolSizeClass(offset, 64_KB, transfer_staging_pool.Limit);
+    const u64 alloc_size = pooled_size ? pooled_size : offset;
+    std::unique_ptr<Native::Rhi::Buffer> staging;
+    if (pooled_size) {
+        staging = transfer_staging_pool.Take(pooled_size, r.scheduler.GetWorkSemaphore()->KnownGpuTick());
+    }
+    if (!staging) {
+        staging = device->CreateBuffer({.size = alloc_size,
+                                        .usage = Native::Rhi::BufferUsageTransferSrc | Native::Rhi::BufferUsageTransferDst,
+                                        .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                        .name = "native shadow tile copy"});
+    }
     if (!staging) return; // the tiles wait for the next use
     Stream& s = Begin();
     ApplyRewrite(depth);
@@ -1463,7 +1471,11 @@ void NativeRenderer::CarryShadowTiles(Native::ImageEntry& depth, Native::ImageEn
     s.cmd.copyImageToBuffer(vk::Image{Handle<VkImage_T>(color.image->NativeHandle())}, vk::ImageLayout::eGeneral, buffer, from);
     GlobalBarrier();
     s.cmd.copyBufferToImage(buffer, vk::Image{Handle<VkImage_T>(depth.image->NativeHandle())}, vk::ImageLayout::eGeneral, into);
-    s.keep.push_back(std::move(staging));
+    if (pooled_size) {
+        s.pooled_transfer_staging.push_back(std::move(staging));
+    } else {
+        s.keep.push_back(std::move(staging));
+    }
     s.written.Add(&depth, s.hud);
     ++s.commands;
     WrittenSubresources(&depth, 0, nullptr); // newer than the R16 picture, which is old outside its tiles
@@ -1581,11 +1593,19 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
         into.push_back(copy);
         offset += u64(width) * height * layers * texel;
     }
-    auto staging = device->CreateBuffer({.size = offset,
-                                         .usage = Native::Rhi::BufferUsageTransferSrc |
-                                                  Native::Rhi::BufferUsageTransferDst,
-                                         .memory = Native::Rhi::MemoryKind::DeviceLocal,
-                                         .name = "native depth twin copy"});
+    const u64 pooled_size = Native::PoolSizeClass(offset, 64_KB, transfer_staging_pool.Limit);
+    const u64 alloc_size = pooled_size ? pooled_size : offset;
+    std::unique_ptr<Native::Rhi::Buffer> staging;
+    if (pooled_size) {
+        staging = transfer_staging_pool.Take(pooled_size, r.scheduler.GetWorkSemaphore()->KnownGpuTick());
+    }
+    if (!staging) {
+        staging = device->CreateBuffer({.size = alloc_size,
+                                        .usage = Native::Rhi::BufferUsageTransferSrc |
+                                                 Native::Rhi::BufferUsageTransferDst,
+                                        .memory = Native::Rhi::MemoryKind::DeviceLocal,
+                                        .name = "native depth twin copy"});
+    }
     if (!staging) {
         return;
     }
@@ -1602,7 +1622,11 @@ void NativeRenderer::SyncDepthTwin(Native::ImageEntry& entry) {
     GlobalBarrier();
     s.cmd.copyBufferToImage(buffer, vk::Image{Handle<VkImage_T>(entry.image->NativeHandle())},
                             vk::ImageLayout::eGeneral, into);
-    s.keep.push_back(std::move(staging)); // freed once the GPU ran this list
+    if (pooled_size) {
+        s.pooled_transfer_staging.push_back(std::move(staging));
+    } else {
+        s.keep.push_back(std::move(staging)); // freed once the GPU ran this list
+    }
     s.written.Add(&entry, s.hud);          // read after the next barrier
     ++s.commands;
     WrittenSubresources(&entry, version, nullptr);
