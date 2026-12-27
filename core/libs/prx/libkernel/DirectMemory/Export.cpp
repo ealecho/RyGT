@@ -258,12 +258,12 @@ int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInf
  // mapping at or above it: titles walk their mappings and check that a mapping covers a whole
  // allocation, so the answer must be the registered allocation, not a page.
  constexpr int findNext = 1;
- GuestAllocations::Range found{};
- const bool hasMatch = GuestAllocations::GuestAllocationsQuery_nid_postfix(address, (flags & findNext) != 0, &found);
+ GuestAllocations::Range matched{};
+ const bool hasMatch = GuestAllocations::GuestAllocationsQuery_nid_postfix(address, (flags & findNext) != 0, &matched);
  if (hasMatch) {
-  info->start = found.allocationAddress;
-  info->end = found.allocationAddress + found.allocationBytes;
-  info->protection = (found.readable ? 1 : 0) | (found.writable ? 2 : 0) | (!found.releasable ? 4 : 0);
+  info->start = matched.allocationAddress;
+  info->end = matched.allocationAddress + matched.allocationBytes;
+  info->protection = (matched.readable ? 1 : 0) | (matched.writable ? 2 : 0) | (!matched.releasable ? 4 : 0);
   int recorded = 0;
   if (GuestProtection(std::max<uintptr_t>(address, info->start), &recorded)) info->protection = recorded;
   std::uintptr_t directStart = 0;
@@ -272,7 +272,7 @@ int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInf
   int memoryType = 0;
   const bool direct = QueryDirectMapping(std::max<uintptr_t>(address, info->start), &directStart, &directEnd, &physicalOffset, &memoryType);
   info->is_direct = direct ? 1u : 0u;
-  info->is_flexible = !direct && best->releasable ? 1u : 0u;
+  info->is_flexible = !direct && matched.releasable ? 1u : 0u;
   if (direct) {
    info->start = std::max(info->start, directStart);
    info->end = std::min(info->end, directEnd);
