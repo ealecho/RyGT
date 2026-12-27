@@ -21,6 +21,7 @@
 #include <tlhelp32.h>
 
 #include "prx/libScePad/include/PadState.hpp"
+#include "prx/libScePad/src/CoreBoostTracker.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 
 namespace {
@@ -67,36 +68,61 @@ void Watch(std::uint64_t mask) {
         set_process(GetCurrentProcess(), ProcessPowerThrottlingClass, &full_speed, sizeof(full_speed));
 
     const DWORD process = GetCurrentProcessId();
-    std::unordered_set<DWORD> done;
+    CoreBoostTracker tracker;
+    std::unordered_set<std::uint32_t> live;
+    constexpr DWORD kActivePollMs = 1000;
+    constexpr DWORD kSteadyPollMs = 3000;
     for (;;) {
+        live.clear();
+        bool sawNewOrPending = false;
         const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snapshot != INVALID_HANDLE_VALUE) {
             THREADENTRY32 entry{};
             entry.dwSize = sizeof(entry);
             for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
-                if (entry.th32OwnerProcessID != process || done.count(entry.th32ThreadID) != 0) continue;
+                if (entry.th32OwnerProcessID != process) continue;
+                const auto tid = static_cast<std::uint32_t>(entry.th32ThreadID);
+                live.insert(tid);
+                if (tracker.NoteSeen(tid)) sawNewOrPending = true;
+                if (!tracker.ShouldProbe(tid)) continue;
                 const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION |
                     THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
-                if (thread == nullptr) continue;
+                if (thread == nullptr) {
+                    tracker.MarkUnnamed(tid);
+                    continue;
+                }
                 PWSTR name = nullptr;
                 if (SUCCEEDED(describe(thread, &name)) && name != nullptr) {
-                    if (IsBusy(name)) {
-                        done.insert(entry.th32ThreadID);
-                        const bool pinned = SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(mask)) != 0;
-                        if (set_thread != nullptr)
-                            set_thread(thread, ThreadPowerThrottlingClass, &full_speed, sizeof(full_speed));
-                        if (std::wcscmp(name, L"Job#0") == 0) SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
-                        std::fprintf(stderr, "[pcores] %ls (tid %lu) -> P-cores 0x%llx%s\n", name, entry.th32ThreadID,
-                            static_cast<unsigned long long>(mask), pinned ? "" : " (not pinned)");
-                        std::fflush(stderr);
+                    if (name[0] != L'\0') {
+                        // Named threads (busy or not) do not need to be reopened every poll.
+                        tracker.MarkSettled(tid);
+                        if (IsBusy(name)) {
+                            const bool pinned = SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(mask)) != 0;
+                            if (set_thread != nullptr)
+                                set_thread(thread, ThreadPowerThrottlingClass, &full_speed, sizeof(full_speed));
+                            if (std::wcscmp(name, L"Job#0") == 0) SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+                            else if (std::wcscmp(name, L"SceSndzAudioOutMain") == 0) SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+                            std::fprintf(stderr, "[pcores] %ls (tid %lu) -> P-cores 0x%llx%s\n", name, entry.th32ThreadID,
+                                static_cast<unsigned long long>(mask), pinned ? "" : " (not pinned)");
+                            std::fflush(stderr);
+                        }
+                    } else {
+                        // Allow newly created threads a few polls to set their description before settling.
+                        tracker.MarkUnnamed(tid);
+                        if (tracker.ShouldProbe(tid)) sawNewOrPending = true;
                     }
                     LocalFree(name);
+                } else {
+                    if (name != nullptr) LocalFree(name);
+                    tracker.MarkUnnamed(tid);
+                    if (tracker.ShouldProbe(tid)) sawNewOrPending = true;
                 }
                 CloseHandle(thread);
             }
             CloseHandle(snapshot);
+            tracker.PruneExited(live);
         }
-        Sleep(1000);  // threads come and go between menus and races
+        Sleep(sawNewOrPending ? kActivePollMs : kSteadyPollMs);
     }
 }
 

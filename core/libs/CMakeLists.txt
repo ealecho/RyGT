@@ -190,6 +190,10 @@ if(BUILD_TESTING)
                         prx/libSceWebBrowserDialog/Export.cpp prx/libSceMsgDialog.native/Export.cpp)
     target_include_directories(common_dialog_states_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME common_dialog_states COMMAND common_dialog_states_tests)
+    # PERF-RT-180: CoreBoost thread-ID tracking, unnamed retry cap and exited-TID pruning.
+    add_test_executable(core_boost_tracker_tests tests/CoreBoostTracker.cpp)
+    target_include_directories(core_boost_tracker_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME core_boost_tracker COMMAND core_boost_tracker_tests)
     if(WIN32)
         # FIX-RT-081: handle-free mutexes (exclusion, recursion, timeouts, no handles left behind).
         add_test_executable(address_mutex_tests tests/AddressMutex.cpp
