@@ -331,7 +331,8 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     if (num < 1 || out == nullptr) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceEnabled = (timo == nullptr || *timo != 0) && KernelWaitTraceNeeded();
+    const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (timo == nullptr) {
         *out = owner->WaitForEvents(ev, num, 0);
     } else if (*timo == 0) {
@@ -339,7 +340,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     } else {
         *out = owner->WaitForEvents(ev, num, *timo);
     }
-    if (timo == nullptr || *timo != 0) {
+    if (traceEnabled) {
         KernelTraceWait_nid_postfix("equeue", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), *out == 0);
     }
     if (*out > 0 && KernelDiagEnabled()) {

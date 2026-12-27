@@ -251,11 +251,19 @@ ImeUi::ImeUi(ImeState* state, const OrbisImeParam* param, const OrbisImeParamExt
 }
 
 ImeUi::~ImeUi() {
+    // Detach from ImGui before locking draw_mutex so waiting for an in-flight PresentThread Draw()
+    // cannot invert lock order with Draw()'s draw_mutex.
+    RemoveLayer(this);
     std::scoped_lock lock(draw_mutex);
     Free();
 }
 
 ImeUi& ImeUi::operator=(ImeUi&& other) {
+    if (this == &other) {
+        return *this;
+    }
+    RemoveLayer(this);
+    RemoveLayer(&other);
     std::scoped_lock lock(draw_mutex, other.draw_mutex);
     Free();
 
@@ -354,10 +362,12 @@ ImeUi& ImeUi::operator=(ImeUi&& other) {
     other.kb_alpha_family = ImeKbLayoutFamily::Latin;
     other.gamepad_input_capture_active = false;
 
-    AddLayer(this);
-    if (!gamepad_input_capture_active && ime_param) {
-        ImGui::Core::AcquireGamepadInputCapture();
-        gamepad_input_capture_active = true;
+    if (state && ime_param) {
+        AddLayer(this);
+        if (!gamepad_input_capture_active) {
+            ImGui::Core::AcquireGamepadInputCapture();
+            gamepad_input_capture_active = true;
+        }
     }
     return *this;
 }
@@ -365,7 +375,7 @@ ImeUi& ImeUi::operator=(ImeUi&& other) {
 void ImeUi::Draw() {
     std::unique_lock<std::mutex> lock{draw_mutex};
 
-    if (!state) {
+    if (!state || !ime_param) {
         return;
     }
 

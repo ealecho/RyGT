@@ -29,6 +29,9 @@ extern "C" {
 // stutter diagnostics (libSceVideoOut.prx's RyGtDiagRecordNs). Zones as in shadGT's ryty_diag.h.
 enum class KernelDiagZone : std::uint32_t { Equeue = 50, Sema = 51, EventFlag = 52, Mutex = 53, Cond = 54, Sleep = 55, FileRead = 56, CondWoken = 57, EqueueWoken = 58 };
 bool KernelDiagEnabled();
+// PERF-RT-177: true when either SHARED_DIAG or APS5_TRACE_WAITS is active so blocking waits skip
+// steady_clock::now() when neither diagnostic is enabled.
+bool KernelWaitTraceNeeded();
 void KernelDiagRecord(KernelDiagZone zone, std::uint64_t nanos, const void* caller);
 /// A mark with a raw argument (CondWoken: signalling thread id << 32 | its call site's offset in
 /// the executable; EqueueWoken: the first event's filter << 48 | its ident).

@@ -46,7 +46,7 @@ PthreadMutex lockedMutex(PthreadMutex* mutex) {
     if (!mutex || !*mutex)
         throw std::invalid_argument("Mutex pointer is null");
     auto* current = *mutex;
-    if (current->_owner.load(std::memory_order_acquire) != std::this_thread::get_id())
+    if (current->_owner.load(std::memory_order_acquire) != RytyThreads::CurrentOwnerId())
         throw std::runtime_error("Condition wait mutex is not owned by the current thread");
     return current;
 }
@@ -54,31 +54,36 @@ PthreadMutex lockedMutex(PthreadMutex* mutex) {
 int waitUntil(PthreadCond* cond, PthreadMutex* mutex, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
     auto* c = resolveCond(cond);
     auto* m = lockedMutex(mutex);
+    const std::uint64_t thread = RytyThreads::CurrentOwnerId();
     bool timedOut = false;
-    const auto waitStart = std::chrono::steady_clock::now();
+    const bool traceEnabled = KernelWaitTraceNeeded();
+    const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     struct Trace {
-        const void* caller; const bool& timedOut; std::chrono::steady_clock::time_point start;
-        ~Trace() { KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
-    } trace{caller, timedOut, waitStart};
+        bool enabled; const void* caller; const bool& timedOut; std::chrono::steady_clock::time_point start;
+        ~Trace() {
+            if (!enabled) return;
+            KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut);
+        }
+    } trace{traceEnabled, caller, timedOut, waitStart};
     if (m->_type == MutexType::Recursive) {
         std::unique_lock<RytyThreads::AddressRecursiveMutex> lock(m->_rmtx, std::adopt_lock);
         const auto previousCount = m->_count;
         m->_count = 0;
-        m->_owner.store(std::thread::id{}, std::memory_order_release);
+        m->_owner.store(0, std::memory_order_release);
         if (deadlineNanos) timedOut = !c->_cv.WaitUntil(lock, *deadlineNanos);
         else c->_cv.Wait(lock);
         if (!timedOut && KernelDiagEnabled()) KernelDiagMark(KernelDiagZone::CondWoken, c->_last_signal.load(std::memory_order_relaxed));
-        m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
+        m->_owner.store(thread, std::memory_order_release);
         m->_count = previousCount;
         lock.release();
         return timedOut ? sceTimedOut : 0;
     }
     std::unique_lock<RytyThreads::AddressMutex> lock(m->_mtx, std::adopt_lock);
-    m->_owner.store(std::thread::id{}, std::memory_order_release);
+    m->_owner.store(0, std::memory_order_release);
     if (deadlineNanos) timedOut = !c->_cv.WaitUntil(lock, *deadlineNanos);
     else c->_cv.Wait(lock);
     if (!timedOut && KernelDiagEnabled()) KernelDiagMark(KernelDiagZone::CondWoken, c->_last_signal.load(std::memory_order_relaxed));
-    m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
+    m->_owner.store(thread, std::memory_order_release);
     lock.release();
     return timedOut ? sceTimedOut : 0;
 }
