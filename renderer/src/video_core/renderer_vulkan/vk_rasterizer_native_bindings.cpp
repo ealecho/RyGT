@@ -1110,6 +1110,10 @@ void NativeRenderer::BindBuffers(const Shader::Info& stage, const AmdGpu::Regs& 
             if (b.direct_tables) TableBuffer(b, table_set, row, info); // FEAT-SGT-085
             if (!b.TablesOnly()) b.bindless_rows.push_back(row);
         }
+        if (direct && buffer_index < direct_entries.size() && direct_entries[buffer_index][3] != 0) { // PERF-GT7-835
+            ++direct_rows;
+            direct_row_bits |= u64{1} << std::min<u32>(buffer_index, 63);
+        }
         b.buffers.push_back(info);
         if (b.TablesOnly()) {
             ++binding.unified;

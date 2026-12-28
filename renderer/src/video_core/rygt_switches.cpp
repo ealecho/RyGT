@@ -55,6 +55,8 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
     "RYGTSW1|SHADGT_TEXTURE_LOD_BIAS_EXPLICIT|flag|Rendering workarounds|off|1 = as before|GT7: SHADGT_TEXTURE_LOD_BIAS also sharpens look-ups at a level the shader computed, such as reflections (GFX-GT7-709).",
     "RYGTSW1|SHADGT_ONE_DEPTH_VIEW|flag|Speed|on|0 = off|Draws that write depth and draws that only test it share one view of the depth picture, so they stay in one render pass (PERF-GT7-702).",
     "RYGTSW1|SHADGT_GT7_DEAD_CLEARS|flag|Speed|on|0 = off|GT7: a clear that the very next copy overwrites completely is left out (PERF-GT7-703).",
+    "RYGTSW1|SHADGT_REPEAT_JOBS|choice|Speed|on|0 = off; check = recorded in full and compared|GT7: a job of the culling that differs from the one before in one small buffer is recorded from that one (PERF-GT7-835, PERF-SGT-525).",
+    "RYGTSW1|SHADGT_REPEAT_JOBS_DIRECT|flag|Speed|on|0 = off|With SHADGT_REPEAT_JOBS: also non-bindless jobs that read a buffer through the direct table (PERF-GT7-835).",
     "RYGTSW1|SHADGT_VR_SKY_HALF|flag|VR|off|1 = on|GT7 in the headset: the big cubes of the sky are made anew in every second round only; the small ones as before (PERF-GT7-734).",
     "RYGTSW1|SHADGT_VR_SHADOW_TILE|choice|VR|off|1 = on; 2 = as now, only counted|GT7 in the headset: of the circuit's shadow map only the tile just written is carried over, not the whole map twice (PERF-GT7-734).",
     "RYGTSW1|SHADGT_VR_WET_ROAD|flag|VR|off|1 = on|GT7 in the headset: in the wet, meshes with a smooth version are drawn plain on every course (the game's own switch); kerbs can look angular (PERF-GT7-734).",

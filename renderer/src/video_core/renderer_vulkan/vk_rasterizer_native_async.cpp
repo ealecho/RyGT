@@ -8,9 +8,12 @@
 #include "ryty_gpu/ryty_vr_times.h"
 #include <map>
 #include <string>
+#include "common/bindless_switch.h"
+#include "video_core/amdgpu/draw_pipe.h"
 #include "video_core/amdgpu/guest_dispatch.h"
 #include "video_core/renderer_vulkan/gpu_markers.h"
 #include "video_core/renderer_vulkan/vk_async_compute.h"
+#include "video_core/renderer_vulkan/vk_bindless_heap.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_native_internal.h"
 
 namespace Vulkan {
@@ -498,11 +501,339 @@ NativeRenderer::AsyncScope::~AsyncScope() {
 
 void NativeRenderer::SwapAsync(bool to_async) {
     RecordContext& c = Ctx();
-    std::swap(c.stream, c.async_stream);
+    std::swap(c.stream_now, c.stream_aside); // PERF-GT7-835: pointer swap instead of 7.8 KB Stream swap
     std::swap(c.snapshot_upload_memo, c.async_snapshot_memo);
     in_async = to_async;
     RytyVr::Early::g_compute_list = to_async; // FIX-GT7-779
     GpuMarkers::t_async = to_async;
+}
+
+int NativeRenderer::RepeatedJobs() {
+    static const int mode = [] {
+        const char* env = std::getenv("SHADGT_REPEAT_JOBS");
+        return env && env[0] == '0' ? 0 : env && env[0] == 'c' ? 2 : 1;
+    }();
+    return mode;
+}
+
+bool NativeRenderer::RepeatsDirectRows() {
+    static const bool on = [] {
+        const char* env = std::getenv("SHADGT_REPEAT_JOBS_DIRECT");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+NativeRenderer::RepeatedJob::Stamps NativeRenderer::JobStamps(const Stream& s) const {
+    const u32 queue = std::min<u32>(AmdGpu::t_guest_queue, 31);
+    return {frame,
+            s.serial,
+            s.resource_recording_serial,
+            regions_taken_in,
+            region_writes_sorted,
+            registry->Generation(),
+            samplers_dropped.load(std::memory_order_acquire),
+            AreaStamp(true),
+            PerFrameEnd(),
+            VideoCore::g_upload_epoch.load(std::memory_order_acquire),
+            r.scheduler.CurrentTick(),
+            u64(frame_writebacks.size()) << 32 | writebacks.size(),
+            async_after[queue],
+            async_side_after[queue],
+            gpu_write_notes.load(std::memory_order_acquire)}; // last element moved by the job itself (NoteJob)
+}
+
+bool NativeRenderer::RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u32 z) {
+    RepeatedJob& last = repeated_job;
+    last.check.waiting = false;
+    if (!last.pipeline) return false;
+    if (std::exchange(last.pipeline, nullptr) != &pipeline) return false;
+    RecordContext& c = Ctx();
+    const auto& guest = AmdGpu::t_guest_dispatch;
+    const Shader::Info& cs = pipeline.GetStage(Shader::SwStage::Compute);
+    const u8 set = u8(Shader::Backend::StageSet(u32(cs.sw_stage)));
+    {
+        const Stream& s = c.async_stream;
+        if (last.job + 1 != AmdGpu::t_recorder_jobs || last.queue != AmdGpu::t_guest_queue || in_async || !s.list ||
+            (!last.direct_tables && !binder) || !AsyncOn() || QueueRests(last.queue)) {
+            return false;
+        }
+        if (last.direct_tables &&
+            (!Common::BindlessOn() || !last.heap || !last.heap->Valid() ||
+             Native::g_direct_tables_verify.load(std::memory_order_relaxed))) {
+            return false;
+        }
+        if (!guest.unsynced || guest.queue == ~0u || guest.queue != s.run_queue || s.run_program != cs.pgm_hash ||
+            s.run_commands != s.commands || s.run_serial != s.resource_recording_serial || !writebacks.empty() ||
+            s.buffers_written.foreign || !s.attach_dirty.entries.empty()) {
+            return false;
+        }
+        if (last.flat.size() != cs.flattened_ud_buf.size() || last.buffers.size() != cs.buffers.size() ||
+            last.stamps != JobStamps(s) || per_frame_drop_due ||
+            has_pending_region_writes.load(std::memory_order_acquire) || device->PendingImageInit() ||
+            registry->HasPendingUploads() || r.FrameDumpActive() || GpuMarkers::On() ||
+            Native::GpuCheckpoints::Requested()) {
+            return false;
+        }
+    }
+    struct Swapped {
+        NativeRenderer& renderer;
+        explicit Swapped(NativeRenderer& renderer_) : renderer{renderer_} {
+            renderer.SwapAsync(true);
+        }
+        ~Swapped() {
+            renderer.SwapAsync(false);
+        }
+        Swapped(const Swapped&) = delete;
+        Swapped& operator=(const Swapped&) = delete;
+    } swapped{*this};
+    Stream& s = c.stream;
+    const u32 commands = s.commands;
+    DrawBindings& b = NextBindings();
+    b.Clear();
+    b.push = last.push;
+    if (last.direct_tables) {
+        b.direct_tables = true;
+        b.verify_tables = false;
+        b.heap = last.heap;
+        b.slot_sequence = last.slot_sequence;
+        b.table_sets = 1u << set;
+        b.tables[set].assign(8 + cs.buffers.size() * 4, 0u);
+        b.table_next[set] = 8;
+    }
+    auto binding = PlanStageResourceBindings(cs, Shader::Backend::StageStart(u32(cs.sw_stage)), false).buffers;
+    u64 wait = 0;
+    async_job_side = async_side_after[last.queue];
+    const u32 rows_before = direct_rows;
+    const auto take = [&](u32 i) {
+        b.buffers.push_back(last.buffers[i]);
+        if (last.direct_tables) {
+            const u32 entry = b.table_next[set];
+            b.table_next[set] += 4;
+            std::copy_n(last.table_words.data() + size_t(i) * 4, 4, b.tables[set].data() + entry);
+            b.buffer_places.push_back(last.buffer_places[i]);
+            ++binding.unified;
+        } else {
+            b.AppendStorageWrite(binding.unified++, true);
+            b.write_sets.push_back(set);
+        }
+        ++binding.buffer;
+    };
+    for (u32 i = 0; i < cs.buffers.size(); ++i) {
+        const auto& desc = cs.buffers[i];
+        if (!desc.IsSpecial()) {
+            std::array<u32, 4> now{}, before{};
+            desc.sharp_fetch.Fetch(cs.flattened_ud_buf.data(), reinterpret_cast<AmdGpu::Buffer*>(now.data()));
+            desc.sharp_fetch.Fetch(last.flat.data(), reinterpret_cast<AmdGpu::Buffer*>(before.data()));
+            if (now == before) {
+                take(i);
+                continue;
+            }
+            if (!last.direct_tables && ((last.rows >> std::min<u32>(i, 63)) & 1)) {
+                return false; // the non-bindless DirectTable taken over holds the old entry
+            }
+            const auto sharp = desc.GetSharp(cs);
+            if (desc.is_written || !sharp.base_address || !sharp.GetSize()) return false;
+            const u64 reach = sharp.GetSize() > (64ull << 20) ? 64ull << 10 : sharp.GetSize(); // as AsyncShaderOk
+            if (!AsyncRangeOk(sharp.base_address, reach, wait)) return false;
+        } else if (desc.buffer_type == Shader::BufferType::DirectTable) {
+            take(i);
+            continue;
+        }
+        BindBuffers(cs, r.liverpool->DrawRegs(), true, binding, b, i, i + 1);
+    }
+    const bool tables_ok = !last.direct_tables ||
+                           (b.buffer_places.size() == last.buffers.size() &&
+                            b.tables[set].size() == 8 + last.buffers.size() * 4 &&
+                            b.table_next[set] == 8 + last.buffers.size() * 4);
+    if (b.failed || b.writes_buffers || !b.gpu_writes.empty() || b.region_writeback ||
+        b.buffers.size() != last.buffers.size() || !tables_ok ||
+        (!last.direct_tables && direct_rows != rows_before) || s.commands != commands || last.stamps != JobStamps(s)) {
+        return false;
+    }
+    if (RepeatedJobs() == 2) {
+        last.check.waiting = true;
+        last.check.stamps = last.stamps;
+        last.check.wait = std::max(async_wait, wait);
+        last.check.direct_tables = last.direct_tables;
+        last.check.table_set = set;
+        last.check.push = b.push;
+        last.check.buffers.assign(b.buffers.begin(), b.buffers.end());
+        if (last.direct_tables) {
+            last.check.table_words.assign(b.tables[set].begin() + 8, b.tables[set].end());
+        } else {
+            last.check.table_words.clear();
+        }
+        return false;
+    }
+    RYVR_TIME('p', u64(AmdGpu::t_guest_queue) << 48 | (cs.pgm_hash & 0xffffffff));
+    async_wait = std::max(async_wait, wait);
+    async_side_wait = std::max(async_side_wait, async_job_side);
+    ++async_stats.taken;
+    struct RingHold { // PERF-GT7-834
+        CommandRing* ring;
+        explicit RingHold(CommandRing* ring_) : ring{ring_} {
+            if (ring) ring->Hold();
+        }
+        ~RingHold() {
+            if (ring) ring->Release();
+        }
+        RingHold(const RingHold&) = delete;
+        RingHold& operator=(const RingHold&) = delete;
+    } ring_hold{r.scheduler.CommandThreadRing()};
+    const CmdBuf cmdbuf{s.cmd};
+    s.pipelines.Compute(pipeline.Handle(), r.instance.IsIntel(), [&] {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.Handle());
+    });
+    PushBindings(pipeline, vk::PipelineBindPoint::eCompute, b);
+    if (b.failed) {
+        NATIVE_DIAGNOSTIC(++stats.skipped);
+        return true;
+    }
+    cmdbuf.dispatch(x, y, z);
+    s.buffers_written = true; // what it wrote is noted since the job before, which wrote the same
+    s.buffers_written.foreign = false;
+    NATIVE_DIAGNOSTIC(++stats.dispatches);
+    s.run_commands = ++s.commands;
+    last.pipeline = &pipeline;
+    last.job = AmdGpu::t_recorder_jobs;
+    last.flat.assign(cs.flattened_ud_buf.begin(), cs.flattened_ud_buf.end());
+    last.push = b.push;
+    last.buffers.assign(b.buffers.begin(), b.buffers.end());
+    if (last.direct_tables) {
+        last.slot_sequence = b.slot_sequence;
+        last.table_words.assign(b.tables[set].begin() + 8, b.tables[set].end());
+        last.buffer_places.assign(b.buffer_places.begin(), b.buffer_places.end());
+    }
+    return true;
+}
+
+void NativeRenderer::NoteJob(const ComputePipeline& pipeline, const DrawBindings& b,
+                             const RepeatedJob::Stamps& before, u32 rows_before) {
+    RepeatedJob& last = repeated_job;
+    const Shader::Info& cs = pipeline.GetStage(Shader::SwStage::Compute);
+    const Stream& s = Ctx().stream;
+    const u8 set = u8(Shader::Backend::StageSet(u32(cs.sw_stage)));
+    const u64 rows = direct_rows != rows_before ? direct_row_bits : 0;
+    const bool bindless = Common::BindlessOn();
+    const bool bindless_ok =
+        !bindless || (b.TablesOnly() && b.heap && b.heap->Valid() && b.table_sets == (1u << set) &&
+                      b.tables[set].size() == 8 + cs.buffers.size() * 4 && b.buffer_places.size() == cs.buffers.size());
+    if (b.failed || b.region_writeback || b.fill_pattern || b.buffers.size() != cs.buffers.size() || !cs.images.empty() ||
+        !cs.samplers.empty() || cs.uses_dma || !bindless_ok ||
+        (!bindless && rows != 0 && (!RepeatsDirectRows() || (rows >> 63))) || GridVramMode() != 0) {
+        return;
+    }
+    const auto after = JobStamps(s);
+    if (const auto other = std::mismatch(before.begin(), before.end() - 1, after.begin());
+        other.first != before.end() - 1) {
+        return;
+    }
+    for (u32 i = 0; i < cs.buffers.size(); ++i) {
+        const auto& desc = cs.buffers[i];
+        if (desc.IsSpecial()) {
+            if (desc.buffer_type != Shader::BufferType::Flatbuf &&
+                desc.buffer_type != Shader::BufferType::SharedMemory &&
+                desc.buffer_type != Shader::BufferType::DirectTable) {
+                return;
+            }
+            continue;
+        }
+        const auto sharp = desc.GetSharp(cs);
+        if (!sharp.base_address || !sharp.GetSize()) continue;
+        const bool row = (rows >> std::min<u32>(i, 63)) & 1;
+        if (row && desc.is_written) return;
+        if (!b.buffers[i].buffer && !row) return;
+        if (desc.is_written) continue;
+        if (!row && b.buffers[i].range >= 64_KB &&
+            (std::ranges::any_of(s.chunks, [&](const auto& chunk) {
+                 return vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == b.buffers[i].buffer;
+             }) ||
+             std::ranges::any_of(s.gathers, [&](const auto& gather) {
+                 return vk::Buffer{gather.second} == b.buffers[i].buffer;
+             }))) {
+            return;
+        }
+        const u64 reach = std::min<u64>(sharp.GetSize(), b.buffers[i].range);
+        for (const auto& [address, size] : b.gpu_writes) {
+            if (sharp.base_address < address + size && address < sharp.base_address + reach) {
+                return;
+            }
+        }
+    }
+    last.pipeline = &pipeline;
+    last.job = AmdGpu::t_recorder_jobs;
+    last.queue = AmdGpu::t_guest_queue;
+    last.direct_tables = bindless;
+    last.heap = bindless ? b.heap : nullptr;
+    last.slot_sequence = bindless ? b.slot_sequence : 0;
+    last.stamps = after;
+    last.rows = rows;
+    last.flat.assign(cs.flattened_ud_buf.begin(), cs.flattened_ud_buf.end());
+    last.push = b.push;
+    last.buffers.assign(b.buffers.begin(), b.buffers.end());
+    if (bindless) {
+        last.table_words.assign(b.tables[set].begin() + 8, b.tables[set].end());
+        last.buffer_places.assign(b.buffer_places.begin(), b.buffer_places.end());
+    } else {
+        last.table_words.clear();
+        last.buffer_places.clear();
+    }
+}
+
+void NativeRenderer::CheckRepeatedJob(const DrawBindings& b, bool barrier) {
+    auto& check = repeated_job.check;
+    check.waiting = false;
+    static u64 checked = 0, wrong = 0, moved = 0;
+    const auto now = JobStamps(Ctx().stream);
+    const auto other = std::mismatch(check.stamps.begin(), check.stamps.end() - 1, now.begin());
+    const auto uploaded = [&](vk::Buffer buffer) {
+        return std::ranges::any_of(Ctx().stream.chunks, [&](const auto& chunk) {
+            return vk::Buffer{Handle<VkBuffer_T>(chunk.buffer->NativeHandle())} == buffer;
+        });
+    };
+    Shader::PushData check_push = check.push;
+    Shader::PushData full_push = b.push;
+    if (check.direct_tables) {
+        check_push.SetBindlessTable(check.table_set, 0);
+        full_push.SetBindlessTable(check.table_set, 0);
+    }
+    int at = -1;
+    if (barrier || !in_async || b.region_writeback || check.wait != async_wait) {
+        at = barrier ? 1000 : !in_async ? 1001 : b.region_writeback ? 1002 : 1003;
+    } else if (check.buffers.size() != b.buffers.size() ||
+               std::memcmp(&check_push, &full_push, sizeof(full_push)) != 0) {
+        at = 1004;
+    } else if (check.direct_tables &&
+               (!b.direct_tables || b.tables[check.table_set].size() != 8 + check.table_words.size())) {
+        at = 1005;
+    }
+    for (size_t i = 0; at < 0 && i < b.buffers.size(); ++i) {
+        const auto &x = check.buffers[i], &y = b.buffers[i];
+        const bool both_uploaded = uploaded(x.buffer) && uploaded(y.buffer);
+        if (both_uploaded ? x.range != y.range : x != y) {
+            at = int(i);
+        } else if (check.direct_tables && !both_uploaded &&
+                   std::memcmp(check.table_words.data() + i * 4, b.tables[check.table_set].data() + 8 + i * 4, 16) !=
+                       0) {
+            at = 2000 + int(i);
+        }
+    }
+    ++checked;
+    if (at >= 0 && other.first != check.stamps.end() - 1) {
+        ++moved;
+        std::fprintf(stderr, "[vr] job repeat check: differs at %d, but stamp %d moved meanwhile (%llu)\n", at,
+                     int(other.first - check.stamps.begin()), (unsigned long long)moved);
+        at = -1;
+    }
+    if (at >= 0 && wrong++ < 40) {
+        std::fprintf(stderr, "[vr] job repeat check: differs at %d of %zu buffers (%llu of %llu)\n", at,
+                     b.buffers.size(), (unsigned long long)wrong, (unsigned long long)checked);
+    }
+    if (checked % 100000 == 0) {
+        std::fprintf(stderr, "[vr] job repeat check: %llu checked, %llu wrong\n", (unsigned long long)checked,
+                     (unsigned long long)wrong);
+    }
 }
 
 NativeRenderer::Stream& NativeRenderer::BeginAsync() {

@@ -911,7 +911,13 @@ void NativeRenderer::DispatchDirect() {
 #ifdef RYGT_VR_DEV
     AmdGpu::g_job_kind = 3, AmdGpu::g_job_width = AmdGpu::g_job_height = 0;
 #endif
-    MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
+    const bool may_repeat =
+        RepeatedJobs() != 0 && RepeatsJobs(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash);
+    if (may_repeat && RepeatJob(*pipeline, cs_program.dim_x, cs_program.dim_y, cs_program.dim_z)) { // PERF-GT7-835 / PERF-SGT-525
+        Report();
+        return;
+    }
+    const bool cleared_meta_now = MetaClearDispatch(pipeline->GetStage(Shader::SwStage::Compute));
     const AsyncScope async_scope{*this, &pipeline->GetStage(Shader::SwStage::Compute)}; // FEAT-GT7-300
     SideJob side{*this, *pipeline}; // PERF-SGT-496
     if (r.FrameDumpActive()) {
@@ -922,6 +928,10 @@ void NativeRenderer::DispatchDirect() {
     SyncUiReads(pipeline->GetStages());
     Stream& s = Begin();
     const u64 work_before = s.resource_recording_serial;
+    std::optional<RepeatedJob::Stamps> stamps; // PERF-GT7-835 / PERF-SGT-525
+    if (may_repeat && in_async && !cleared_meta_now) stamps = JobStamps(s);
+    const u32 rows_before = direct_rows;
+    direct_row_bits = 0;
     DrawBindings& b = NextBindings();
     std::optional<Native::OrderedTiming::Scope> bind_phase; // DIAG-SGT-023
     bind_phase.emplace(Native::OrderedTiming::BindPhase);
@@ -1342,6 +1352,18 @@ void NativeRenderer::DispatchDirect() {
                          cs.pgm_hash, pipeline->KeyHash(), cs.uses_fp64);
             }
         }
+        // PERF-GT7-834: hand a compute list's jobs to the command thread together.
+        struct RingHold {
+            CommandRing* ring;
+            explicit RingHold(CommandRing* ring_) : ring{ring_} {
+                if (ring) ring->Hold();
+            }
+            ~RingHold() {
+                if (ring) ring->Release();
+            }
+            RingHold(const RingHold&) = delete;
+            RingHold& operator=(const RingHold&) = delete;
+        } ring_hold{in_async ? r.scheduler.CommandThreadRing() : nullptr};
         // FIX-188: Intel Arc (#65) binds the pipeline every time (tile work runs between).
         s.pipelines.Compute(pipeline->Handle(), r.instance.IsIntel(), [&] {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
@@ -1525,6 +1547,8 @@ void NativeRenderer::DispatchDirect() {
     s.run_commands = s.commands;
     s.run_queue = AmdGpu::t_guest_dispatch.queue; // PERF-SGT-245
     s.run_serial = s.resource_recording_serial;
+    if (repeated_job.check.waiting) CheckRepeatedJob(b, run_barrier);
+    if (stamps) NoteJob(*pipeline, b, *stamps, rows_before); // PERF-GT7-835 / PERF-SGT-525
     side.Leave(b);
     ChunkFlushCheck();
     Report();

@@ -2823,6 +2823,49 @@ private:
     AmdGpu::FrameTurns async_turns{2, 16}; ///< PERF-GT7-321: 0 all on the graphics queue, 1 with the lanes
     Stream& BeginAsync();
     void SwapAsync(bool to_async);
+    /// PERF-GT7-835 / PERF-SGT-525 (SHADGT_REPEAT_JOBS=0: off, =check: recorded in full and compared):
+    /// the last job of GT7's culling, for the next one if that is the same with other words. Supports
+    /// both bindless direct tables (monitor) and descriptor sets (non-bindless).
+    struct RepeatedJob {
+        const ComputePipeline* pipeline = nullptr; ///< null: nothing to repeat
+        u64 job = 0;
+        u32 queue = 0;
+        bool direct_tables = false;
+        BindlessHeap* heap = nullptr;
+        u64 slot_sequence = 0;
+        using Stamps = std::array<u64, 15>;
+        Stamps stamps{};
+        std::vector<u32> flat; ///< its flattened user data
+        u64 rows = 0;          ///< a bit for each buffer the direct table holds (non-bindless)
+        Shader::PushData push{};
+        std::vector<vk::DescriptorBufferInfo> buffers;
+        std::vector<u32> table_words;   ///< rows 2..N of b.tables[set] when direct_tables
+        std::vector<u32> buffer_places; ///< b.buffer_places when direct_tables
+        struct Check {
+            bool waiting = false;
+            Stamps stamps{};
+            u64 wait = 0;
+            bool direct_tables = false;
+            u8 table_set = 0;
+            Shader::PushData push{};
+            std::vector<vk::DescriptorBufferInfo> buffers;
+            std::vector<u32> table_words;
+        } check;
+    } repeated_job;
+    u32 direct_rows = 0;     ///< buffers BindBuffers left to the direct table
+    u64 direct_row_bits = 0; ///< which ones, since DispatchDirect cleared it (bit 63: >=63)
+    static bool RepeatsDirectRows();
+    static int RepeatedJobs(); ///< 0 off, 1 on, 2 checked
+    static bool RepeatsJobs(u64 program) {
+        return program == 0x5972569e || program == 0x7dd8d7b6;
+    }
+    RepeatedJob::Stamps JobStamps(const Stream& s) const;
+    /// Records the job from the one before; false: nothing was done, the full way it is.
+    bool RepeatJob(const ComputePipeline& pipeline, u32 x, u32 y, u32 z);
+    /// After a job of the compute list was recorded in full. `before`: from before its first look-up.
+    void NoteJob(const ComputePipeline& pipeline, const DrawBindings& b,
+                 const RepeatedJob::Stamps& before, u32 rows_before);
+    void CheckRepeatedJob(const DrawBindings& b, bool barrier);
     bool AsyncRangeOk(VAddr address, u64 size, u64& wait);
     bool AsyncShaderOk(const Shader::Info& cs, u64& wait);
     /// Around one dispatch or fill: recorded into the compute list where that is possible.
@@ -3150,7 +3193,25 @@ private:
     struct RecordContext {
         RecordContext();
         ~RecordContext();
-        Stream stream;
+        RecordContext(const RecordContext&) = delete; ///< stream_now points into it
+        RecordContext& operator=(const RecordContext&) = delete;
+        /// PERF-GT7-835: swap two pointers in SwapAsync instead of swapping ~7.8 KB Stream structs.
+        std::array<Stream, 2> both_streams;
+        Stream* stream_now = &both_streams[0];
+        Stream* stream_aside = &both_streams[1];
+        Stream& StreamNow() {
+            return *stream_now;
+        }
+        const Stream& StreamNow() const {
+            return *stream_now;
+        }
+        Stream& StreamAside() {
+            return *stream_aside;
+        }
+        const Stream& StreamAside() const {
+            return *stream_aside;
+        }
+        __declspec(property(get = StreamNow)) Stream stream;
         /// GT7-UW: the HUD draws over white, recorded in a list of their own that runs right
         /// after the main one (which draws them over black): neither list switches between the
         /// two pictures, so consecutive HUD draws stay in one pass without barriers between them.
@@ -3160,7 +3221,7 @@ private:
         Stream hud_black_stream;
         /// FEAT-GT7-300: the list for the compute queue, swapped with `stream` while it is
         /// recorded (AsyncScope), and its snapshot memo.
-        Stream async_stream;
+        __declspec(property(get = StreamAside)) Stream async_stream;
         std::unique_ptr<SnapshotUploadMemo> async_snapshot_memo;
         std::unique_ptr<SnapshotUploadMemo> snapshot_upload_memo;
         /// FEAT-SGT-022: the per-draw bindings scratch, one slot per draw whose binds the
