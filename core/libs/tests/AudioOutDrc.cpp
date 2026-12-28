@@ -207,8 +207,8 @@ int main() {
     TestPassthroughAt60Fps();
     // 220 Hz sine at 48 kHz has max per-sample delta 2*pi*220/48000 = 0.0288; allow < 0.05 to catch any click.
     TestSustainedSlowDipAndRecovery(58.0, 0.05);
-    TestSustainedSlowDipAndRecovery(47.0, 0.05);
-    TestSustainedSlowDipAndRecovery(47.0, 0.05, 8, 4.0);
+    TestSustainedSlowDipAndRecovery(51.0, 0.05);
+    TestSustainedSlowDipAndRecovery(51.0, 0.05, 8, 4.0);
     TestEightChannelStretch();
     TestS16AndInvalidInputs();
     if (failures != 0) {

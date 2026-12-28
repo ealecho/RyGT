@@ -35,17 +35,18 @@ struct AudioOutDrcOutput {
 class AudioOutDrc {
 public:
     static constexpr std::uint32_t kMaxChannels = 8;
-    // Cap per-port resampler scratch memory (256 KB covers up to 8ch F32 @ 2048 frames * 1.35x).
+    // Cap per-port resampler scratch memory (256 KB covers up to 8ch F32 @ 2048 frames * 1.22x).
     static constexpr std::size_t kMaxOutputBytes = 256u * 1024u;
-    // Maximum output length multiplier is 1.0 + kMaxStretch = 1.35x (absorbs dips down to ~44.4 fps).
-    static constexpr double kMaxStretch = 0.35;
+    // Maximum output length multiplier is 1.0 + kMaxStretch = 1.22x (absorbs dips down to ~49.2 fps
+    // without noticeable harmonic engine-note pitch warble).
+    static constexpr double kMaxStretch = 0.22;
     static constexpr double kLowWaterFill = 0.65;
     static constexpr double kRecoverFill = 0.78;
-    static constexpr double kKp = 0.55;
-    static constexpr double kKi = 0.06;
-    static constexpr double kEmergencyFill = 0.25;
-    static constexpr double kEmergencyKp = 0.90;
-    static constexpr double kAttackSlew = 0.025;
+    static constexpr double kKp = 0.45;
+    static constexpr double kKi = 0.05;
+    static constexpr double kEmergencyFill = 0.20;
+    static constexpr double kEmergencyKp = 0.65;
+    static constexpr double kAttackSlew = 0.015;
     static constexpr double kReleaseSlew = 0.004;
     static constexpr double kPassthroughEps = 1e-4;
     static constexpr std::uint32_t kPrimeBlocks = 8;
