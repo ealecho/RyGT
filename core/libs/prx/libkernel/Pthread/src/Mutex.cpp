@@ -20,17 +20,13 @@ constexpr int sceBusy = static_cast<int>(0x80020010u);
 constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
 std::mutex initializationMutex;
 
-// PERF-GTS-269 (RYGT_MUTEX_SPIN=<tries>, default 40, 0 = off): a mutex that is held is tried that
-// many more times, a pause apart, before the thread blocks (the PS4's library does this for
-// its adaptive type, 4, which is also recorded here). The host mutex blocks in the
-// kernel at once and its unlock then wakes the waiter there. In GT Sport's heavy frames at
-// Autopolis (100 to 290 ms of job-thread CPU in one frame against 25) 70% of the job threads'
-// time was NtWaitForSingleObject and NtSetEvent under these calls. The PS4's library tries
-// 2000 times.
+// PERF-GTS-269 / PERF-RT-186 (RYGT_MUTEX_SPIN=<tries>, default 96, 0 = off): a mutex that is held
+// spins read-only (test-and-test-and-set) so waiters avoid RFO cache-line storms across cores before
+// issuing try_lock or blocking in the kernel.
 int MutexSpinTries() {
     static const int tries = [] {
         const char* env = std::getenv("RYGT_MUTEX_SPIN");
-        if (!env || !*env) return 40; // a race with 40: 99% of held locks got without sleeping
+        if (!env || !*env) return 96;
         const long value = std::strtol(env, nullptr, 10);
         return static_cast<int>(value < 0 ? 0 : value > 20000 ? 20000 : value);
     }();
@@ -52,6 +48,7 @@ thread_local std::uint32_t g_localLocks[2] = {};
 thread_local std::uint32_t g_localHeld[2] = {};
 thread_local std::uint32_t g_localSpun[2] = {};
 thread_local bool g_localStatsTornDown = false;
+thread_local bool g_localFlusherInstalled = false;
 
 void FlushLocalStatsKind(int kind) noexcept {
     if (g_localLocks[kind]) {
@@ -77,8 +74,10 @@ struct ThreadMutexStatsFlusher {
 };
 
 void EnsureStatsFlusher() {
+    if (g_localFlusherInstalled) return;
     thread_local ThreadMutexStatsFlusher flusher;
     (void)flusher;
+    g_localFlusherInstalled = true;
 }
 
 void ReportMutexes() {
@@ -120,12 +119,14 @@ void LockCounted(TNative& native, bool adaptive) {
     } else {
         ++g_localHeld[kind];
     }
-    // Every mutex: GT Sport creates none as adaptive (a race: 6 to 8 million locks in 10 s on
-    // ordinary ones, 1.6 to 2.3 million of them found held). The tries must stay few: at 200,000
-    // held locks a second, 64 tries of 16 pauses each used up the cores the renderer runs on.
+    // PERF-RT-186: read-only test-and-test-and-set spin avoids RFO cache-line bouncing across
+    // contended cores while the owner still holds the lock.
     const int tries = MutexSpinTries();
     for (int i = 0; i < tries; ++i) {
         __builtin_ia32_pause();
+        if constexpr (requires(const TNative& m) { m.is_locked(); }) {
+            if (native.is_locked()) continue;
+        }
         if (native.try_lock()) {
             if (tornDown) {
                 g_spun[kind].fetch_add(1, std::memory_order_relaxed);

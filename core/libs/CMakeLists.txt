@@ -240,6 +240,15 @@ if(BUILD_TESTING)
         target_include_directories(kernel_sync_fastpath_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         add_test(NAME kernel_sync_fastpath COMMAND kernel_sync_fastpath_tests)
         set_tests_properties(kernel_sync_fastpath PROPERTIES TIMEOUT 30)
+        # PERF-RT-186..190: TTS mutex spin, untimed WaitOnAddress condvar, EventFlag/Sem fast paths.
+        add_test_executable(kernel_cpu_omnibus_tests tests/KernelCpuOmnibus.cpp
+                            prx/libkernel/Pthread/src/AddressMutex.cpp
+                            prx/libkernel/Pthread/src/Sem.cpp
+                            prx/libkernel/EventFlag/src/EventFlag.cpp
+                            prx/libkernel/Time/TimedWait.cpp)
+        target_include_directories(kernel_cpu_omnibus_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        add_test(NAME kernel_cpu_omnibus COMMAND kernel_cpu_omnibus_tests)
+        set_tests_properties(kernel_cpu_omnibus PROPERTIES TIMEOUT 30)
     endif()
 endif()
 

@@ -167,6 +167,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
                 throw std::runtime_error("Guest thread stack is not fully committed");
             cursor = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
         }
+        self->nativeThreadId.store(GetCurrentThreadId(), std::memory_order_release);
         self->threadId = std::this_thread::get_id();
         currentThread = self;
         if (!self->name.empty()) {
@@ -335,6 +336,7 @@ Pthread APS5_VABI scePthreadSelf() {
         if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
             throw std::system_error(GetLastError(), std::system_category(), "Adopting guest thread");
         adopted->nativeHandle = handle;
+        adopted->nativeThreadId.store(GetCurrentThreadId(), std::memory_order_release);
         adopted->threadId = std::this_thread::get_id();
         adopted->_detached = true;
         adopted->references.store(1, std::memory_order_relaxed);

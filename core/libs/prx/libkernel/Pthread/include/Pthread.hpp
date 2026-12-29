@@ -70,9 +70,10 @@ struct PthreadCondPrivate {
 };
 
 struct PthreadSemPrivate {
-    std::mutex _mutex;
+    RytyThreads::AddressMutex _mutex;
     TimedWait::Condition _cv;
     int _count = 0;
+    int _waiters = 0;
 
     explicit PthreadSemPrivate(unsigned int value) : _count(static_cast<int>(value)) {}
 };
@@ -95,6 +96,7 @@ struct PthreadAttrPrivate {
 struct PthreadPrivate {
 #ifdef _WIN32
     void* nativeHandle = nullptr;
+    std::atomic<std::uint32_t> nativeThreadId{0};
 #else
     std::thread _thr;
 #endif

@@ -53,6 +53,10 @@ public:
     AddressMutex(const AddressMutex&) = delete;
     AddressMutex& operator=(const AddressMutex&) = delete;
 
+    bool is_locked() const noexcept {
+        return state.load(std::memory_order_relaxed) != 0;
+    }
+
     bool try_lock() noexcept {
         std::uint32_t expected = 0;
         return state.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed);
@@ -104,6 +108,10 @@ public:
     AddressRecursiveMutex() = default;
     AddressRecursiveMutex(const AddressRecursiveMutex&) = delete;
     AddressRecursiveMutex& operator=(const AddressRecursiveMutex&) = delete;
+
+    bool is_locked() const noexcept {
+        return inner.is_locked();
+    }
 
     bool try_lock() noexcept {
         if (Again()) return true;

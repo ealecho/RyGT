@@ -62,7 +62,7 @@ public:
     void Wait(TLock& lock) {
 #ifdef _WIN32
         if (!Coarse()) {
-            Waiter* waiter = enqueue();
+            Waiter* waiter = enqueue(false);
             lock.unlock();
             waitSignal(waiter);
             lock.lock();
@@ -76,7 +76,7 @@ public:
     bool WaitUntil(TLock& lock, std::uint64_t deadlineNanos) {
 #ifdef _WIN32
         if (!Coarse()) {
-            Waiter* waiter = enqueue();
+            Waiter* waiter = enqueue(true);
             lock.unlock();
             const bool signaled = waitSignalUntil(waiter, deadlineNanos);
             lock.lock();
@@ -101,7 +101,7 @@ public:
 
 private:
 #ifdef _WIN32
-    Waiter* enqueue();
+    Waiter* enqueue(bool timed);
     void unlink(Waiter* waiter);
     void waitSignal(Waiter* waiter);
     bool waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos);

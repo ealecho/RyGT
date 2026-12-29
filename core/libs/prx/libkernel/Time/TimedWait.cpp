@@ -62,16 +62,34 @@ void SleepNanosCoarse(std::uint64_t nanos) {
 
 #ifdef _WIN32
 
+constexpr std::uint32_t WAITER_QUEUED = 0;
+constexpr std::uint32_t WAITER_SLEEPING = 1;
+constexpr std::uint32_t WAITER_SIGNALED = 2;
+
 struct Waiter {
-    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    HANDLE timer = CreateHighResolutionTimer();
+    HANDLE event = nullptr;
+    HANDLE timer = nullptr;
     Waiter* previous = nullptr;
     Waiter* next = nullptr;
     bool queued = false;
-    // PERF-RT-177: user-space signal flag polled during the spin tail instead of invoking
-    // WaitForSingleObject(event, 0) in a tight loop.
-    std::atomic<bool> signaled{false};
+    bool timed = false;
+    // PERF-RT-188: 3-state futex word for untimed WaitOnAddress waits and timed spin-tail polling.
+    std::atomic<std::uint32_t> state{WAITER_QUEUED};
+    // Reference count keeps Waiter alive while a notifier signals outside queueLock even if the
+    // woken thread exits immediately.
+    std::atomic<std::uint32_t> refs{1};
     DWORD thread_id = GetCurrentThreadId();
+
+    void EnsureTimedHandles() {
+        if (!event) event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!timer) timer = CreateHighResolutionTimer();
+    }
+
+    void Release() noexcept {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete this;
+        }
+    }
 
     ~Waiter() {
         if (event) CloseHandle(event);
@@ -82,7 +100,20 @@ struct Waiter {
 namespace {
 
 void WINAPI DestroyWaiter(void* value) {
-    delete static_cast<Waiter*>(value);
+    static_cast<Waiter*>(value)->Release();
+}
+
+void SignalWaiter(Waiter* waiter) noexcept {
+    if (waiter->timed) {
+        waiter->state.store(WAITER_SIGNALED, std::memory_order_release);
+        SetEvent(waiter->event);
+    } else {
+        const std::uint32_t prev = waiter->state.exchange(WAITER_SIGNALED, std::memory_order_acq_rel);
+        if (prev == WAITER_SLEEPING) {
+            RytyThreads::AddressWaitDetail::WakeOne(waiter->state);
+        }
+    }
+    waiter->Release();
 }
 
 Waiter* ThisThreadWaiter() {
@@ -101,7 +132,7 @@ bool EventSet(HANDLE event, DWORD milliseconds) {
 
 bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
     for (;;) {
-        if (waiter->signaled.load(std::memory_order_acquire)) {
+        if (waiter->state.load(std::memory_order_acquire) == WAITER_SIGNALED) {
             WaitForSingleObject(waiter->event, INFINITE);
             return true;
         }
@@ -126,10 +157,12 @@ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
 
 }  // namespace
 
-Waiter* Condition::enqueue() {
+Waiter* Condition::enqueue(bool timed) {
     Waiter* waiter = ThisThreadWaiter();
+    if (timed) waiter->EnsureTimedHandles();
     std::lock_guard lock(queueLock);
-    waiter->signaled.store(false, std::memory_order_relaxed);
+    waiter->timed = timed;
+    waiter->state.store(WAITER_QUEUED, std::memory_order_relaxed);
     waiter->queued = true;
     waiter->next = nullptr;
     waiter->previous = tail;
@@ -150,15 +183,23 @@ void Condition::unlink(Waiter* waiter) {
 }
 
 void Condition::waitSignal(Waiter* waiter) {
-    WaitForSingleObject(waiter->event, INFINITE);
+    if (waiter->state.load(std::memory_order_acquire) == WAITER_SIGNALED) return;
+    std::uint32_t expected = WAITER_QUEUED;
+    if (waiter->state.compare_exchange_strong(expected, WAITER_SLEEPING, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        while (waiter->state.load(std::memory_order_acquire) != WAITER_SIGNALED) {
+            RytyThreads::AddressWaitDetail::Wait(waiter->state, WAITER_SLEEPING, RytyThreads::AddressWaitDetail::Forever);
+        }
+    }
 }
 
 bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
     if (WaitEventUntil(waiter, deadlineNanos)) return true;
-    std::lock_guard lock(queueLock);
-    if (waiter->queued) {
-        unlink(waiter);
-        return false;
+    {
+        std::lock_guard lock(queueLock);
+        if (waiter->queued) {
+            unlink(waiter);
+            return false;
+        }
     }
     WaitForSingleObject(waiter->event, INFINITE);
     return true;
@@ -169,25 +210,33 @@ void Condition::NotifyOne() {
         coarse->notify_one();
         return;
     }
-    std::lock_guard lock(queueLock);
-    Waiter* waiter = head;
-    if (!waiter) return;
-    unlink(waiter);
-    waiter->signaled.store(true, std::memory_order_release);
-    SetEvent(waiter->event);
+    Waiter* waiter = nullptr;
+    {
+        std::lock_guard lock(queueLock);
+        waiter = head;
+        if (!waiter) return;
+        unlink(waiter);
+        waiter->refs.fetch_add(1, std::memory_order_relaxed);
+    }
+    SignalWaiter(waiter);
 }
 
 bool Condition::NotifyThread(std::uint32_t thread_id) {
     if (Coarse()) return false;
-    std::lock_guard lock(queueLock);
-    for (Waiter* waiter = head; waiter; waiter = waiter->next) {
-        if (waiter->thread_id != thread_id) continue;
-        unlink(waiter);
-        waiter->signaled.store(true, std::memory_order_release);
-        SetEvent(waiter->event);
-        return true;
+    Waiter* found = nullptr;
+    {
+        std::lock_guard lock(queueLock);
+        for (Waiter* waiter = head; waiter; waiter = waiter->next) {
+            if (waiter->thread_id != thread_id) continue;
+            unlink(waiter);
+            waiter->refs.fetch_add(1, std::memory_order_relaxed);
+            found = waiter;
+            break;
+        }
     }
-    return false;
+    if (!found) return false;
+    SignalWaiter(found);
+    return true;
 }
 
 void Condition::NotifyAll() {
@@ -195,11 +244,24 @@ void Condition::NotifyAll() {
         coarse->notify_all();
         return;
     }
-    std::lock_guard lock(queueLock);
-    while (Waiter* waiter = head) {
-        unlink(waiter);
-        waiter->signaled.store(true, std::memory_order_release);
-        SetEvent(waiter->event);
+    Waiter* batch = nullptr;
+    {
+        std::lock_guard lock(queueLock);
+        batch = head;
+        if (!batch) return;
+        head = nullptr;
+        tail = nullptr;
+        for (Waiter* waiter = batch; waiter; waiter = waiter->next) {
+            waiter->previous = nullptr;
+            waiter->queued = false;
+            waiter->refs.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    while (batch) {
+        Waiter* next = batch->next;
+        batch->next = nullptr;
+        SignalWaiter(batch);
+        batch = next;
     }
 }
 
@@ -234,6 +296,9 @@ std::uint64_t NowNanos() {
     LARGE_INTEGER counter{};
     QueryPerformanceCounter(&counter);
     const std::uint64_t ticks = static_cast<std::uint64_t>(counter.QuadPart);
+    // PERF-RT-189: Windows 10/11 invariant TSC QPC frequency is always 10 MHz (100 ns/tick);
+    // avoid two 64-bit divisions per timestamp query.
+    if (frequency == 10000000ULL) return ticks * 100ULL;
     return (ticks / frequency) * 1000000000ULL + (ticks % frequency) * 1000000000ULL / frequency;
 #else
     struct timespec ts{};
