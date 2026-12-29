@@ -219,12 +219,19 @@ void NativeRenderer::SideSubmitted(u64 tick) {
 bool NativeRenderer::SideDone(u64 value) {
     Semaphore* const at = r.scheduler.SideSemaphore();
     if (!at->IsFree(value)) {
+        // PERF-SGT-526: skip vkGetSemaphoreCounterValue when the second-queue submission
+        // signaling `value` has not yet been handed to the Vulkan driver.
+        if (!at->IsSubmitted(value)) {
+            return false;
+        }
         at->Refresh();
         if (!at->IsFree(value)) {
             return false;
         }
     }
-    second.writes.Forget(at->KnownGpuTick());
+    if (!second.writes.Empty()) {
+        second.writes.Forget(at->KnownGpuTick());
+    }
     return true;
 }
 

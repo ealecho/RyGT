@@ -2890,7 +2890,13 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }
     };
     if (!from_prepared) {
-        StartBindings(*pipeline, regs, b, !retained_tag && !RytyUpscale::GuestOutputDlss()); // FEAT-SGT-094
+        const Shader::Info* cfs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        // PERF-SGT-526: only disable KeepPixel on GT7's final DLSS composition pass (0xdf75f23b),
+        // which clamps texture extents via g_texture_extent_clamp; all other draws can keep pixel
+        // stage bindings safely under DLSS.
+        const bool is_dlss_composition =
+            Common::IsGt7() && RytyUpscale::GuestOutputDlss() && cfs && cfs->pgm_hash == 0xdf75f23b;
+        StartBindings(*pipeline, regs, b, !retained_tag && !is_dlss_composition); // FEAT-SGT-094
         // FEAT-SGT-189: GT7's final composition (0xdf75f23b) reads an unwritten full-screen
         // RGBA16F input described at the guest output's size (2560x1440) over memory the game
         // allocated for the scene (1280x720): it read other resources' data, a dark band across
@@ -2902,11 +2908,9 @@ void NativeRenderer::RecordDraw(bool is_indexed, u32 index_offset, const Indirec
         }();
         auto& clamp = VideoCore::g_texture_extent_clamp;
         clamp = {};
-        if (composition_clamp && Common::IsGt7() && RytyUpscale::GuestOutputDlss()) {
+        if (composition_clamp && is_dlss_composition) {
             const auto& layout = RytyUpscale::DlssLayout();
-            const Shader::Info* cfs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-            if (cfs && cfs->pgm_hash == 0xdf75f23b && layout.scene.width &&
-                layout.scene.width < layout.output.width) {
+            if (layout.scene.width && layout.scene.width < layout.output.width) {
                 clamp = {layout.output.width, layout.output.height, layout.scene.width,
                          layout.scene.height};
             }

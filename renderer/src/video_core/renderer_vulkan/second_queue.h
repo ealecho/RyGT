@@ -121,11 +121,21 @@ public:
                 return;
             }
         }
+        if (ranges.empty()) {
+            min_begin = begin;
+            max_end = end;
+        } else {
+            min_begin = std::min(min_begin, begin);
+            max_end = std::max(max_end, end);
+        }
         ranges.push_back({begin, end, value});
     }
 
     /// The last list before `before` that writes in [begin, end) (0: none).
     u64 Over(u64 begin, u64 end, u64 before = ~u64{0}) const {
+        if (ranges.empty() || end <= min_begin || begin >= max_end) {
+            return 0;
+        }
         u64 value = 0;
         for (const auto& at : ranges) {
             if (at.begin < end && begin < at.end && at.value < before) {
@@ -137,7 +147,23 @@ public:
 
     /// The lists up to this one are done.
     void Forget(u64 done) {
-        std::erase_if(ranges, [done](const auto& at) { return at.value <= done; });
+        if (ranges.empty()) {
+            return;
+        }
+        if (std::erase_if(ranges, [done](const auto& at) { return at.value <= done; }) == 0) {
+            return;
+        }
+        if (ranges.empty()) {
+            min_begin = ~u64{0};
+            max_end = 0;
+            return;
+        }
+        min_begin = ranges[0].begin;
+        max_end = ranges[0].end;
+        for (size_t i = 1; i < ranges.size(); ++i) {
+            min_begin = std::min(min_begin, ranges[i].begin);
+            max_end = std::max(max_end, ranges[i].end);
+        }
     }
 
 private:
@@ -145,6 +171,8 @@ private:
         u64 begin, end, value;
     };
     std::vector<At> ranges;
+    u64 min_begin = ~u64{0};
+    u64 max_end = 0;
 };
 
 } // namespace Vulkan
