@@ -171,8 +171,14 @@ int APS5_VABI scePthreadCondSignalto(PthreadCond* cond, Pthread thread) {
         const char* value = std::getenv("RYGT_COND_TARGETED");
         return value && value[0] == '1';
     }();
-    const DWORD target = (targeted || KernelDiagEnabled()) && thread && thread->nativeHandle
-                             ? GetThreadId(thread->nativeHandle) : 0;
+    DWORD target = 0;
+    if ((targeted || KernelDiagEnabled()) && thread) {
+        target = thread->nativeThreadId.load(std::memory_order_acquire);
+        if (target == 0 && thread->nativeHandle) {
+            target = GetThreadId(thread->nativeHandle);
+            if (target != 0) thread->nativeThreadId.store(target, std::memory_order_release);
+        }
+    }
     const bool use_target = targeted && target != 0 && !TimedWait::Coarse();
     const bool found = use_target && c->_cv.NotifyThread(target);
     if (KernelDiagEnabled())

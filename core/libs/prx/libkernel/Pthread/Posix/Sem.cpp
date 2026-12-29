@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "Common.hpp"
+#include "prx/libkernel/Pthread/include/AddressMutex.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <cerrno>
 #include <chrono>
@@ -11,9 +12,10 @@
 
 // The guest sem_t is at least 8 bytes; its first word holds a pointer to the host semaphore.
 struct PosixSemaphore {
-    std::mutex lock;
+    RytyThreads::AddressMutex lock;
     TimedWait::Condition available;
-    unsigned int count;
+    unsigned int count = 0;
+    unsigned int waiters = 0;
 };
 
 static constexpr int GUEST_EAGAIN = 35;
@@ -33,12 +35,21 @@ static PosixSemaphore* Get(void* sem) {
 
 static int WaitFor(PosixSemaphore* semaphore, const KernelUseconds* usec) {
     std::unique_lock lock(semaphore->lock);
+    if (semaphore->count > 0) {
+        --semaphore->count;
+        return 0;
+    }
+    if (usec && *usec == 0) return Fail(PosixThread::GUEST_ETIMEDOUT);
+    ++semaphore->waiters;
     const auto ready = [&] { return semaphore->count > 0; };
+    bool acquired = true;
     if (usec) {
-        if (!semaphore->available.WaitUntil(lock, TimedWait::DeadlineNanos(*usec), ready)) return Fail(PosixThread::GUEST_ETIMEDOUT);
+        acquired = semaphore->available.WaitUntil(lock, TimedWait::DeadlineNanos(*usec), ready);
     } else {
         semaphore->available.Wait(lock, ready);
     }
+    --semaphore->waiters;
+    if (!acquired) return Fail(PosixThread::GUEST_ETIMEDOUT);
     --semaphore->count;
     return 0;
 }
@@ -95,11 +106,13 @@ int APS5_VABI sem_reltimedwait_np_nid_postfix(void* sem, uint32_t usec) {
 int APS5_VABI sem_post_nid_postfix(void* sem) {
     auto* semaphore = Get(sem);
     if (!semaphore) return Fail(PosixThread::GUEST_EINVAL);
+    bool wake = false;
     {
         std::lock_guard lock(semaphore->lock);
         ++semaphore->count;
+        wake = semaphore->waiters > 0;
     }
-    semaphore->available.NotifyOne();
+    if (wake) semaphore->available.NotifyOne();
     return 0;
 }
 

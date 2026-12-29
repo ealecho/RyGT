@@ -55,18 +55,26 @@ int APS5_VABI scePthreadSemDestroy(PthreadSem* sem) {
 
 int APS5_VABI scePthreadSemPost(PthreadSem* sem) {
     auto* current = resolveSem(sem);
+    bool wake = false;
     {
         std::lock_guard lock(current->_mutex);
         ++current->_count;
+        wake = current->_waiters > 0;
     }
-    current->_cv.NotifyOne();
+    if (wake) current->_cv.NotifyOne();
     return 0;
 }
 
 int APS5_VABI scePthreadSemWait(PthreadSem* sem) {
     auto* current = resolveSem(sem);
     std::unique_lock lock(current->_mutex);
+    if (current->_count > 0) {
+        --current->_count;
+        return 0;
+    }
+    ++current->_waiters;
     current->_cv.Wait(lock, [&] { return current->_count > 0; });
+    --current->_waiters;
     --current->_count;
     return 0;
 }
@@ -83,7 +91,15 @@ int APS5_VABI scePthreadSemTrywait(PthreadSem* sem) {
 int APS5_VABI scePthreadSemTimedwait(PthreadSem* sem, KernelUseconds usec) {
     auto* current = resolveSem(sem);
     std::unique_lock lock(current->_mutex);
+    if (current->_count > 0) {
+        --current->_count;
+        return 0;
+    }
+    if (usec == 0)
+        return sceTimedOut;
+    ++current->_waiters;
     const auto acquired = current->_cv.WaitUntil(lock, TimedWait::DeadlineNanos(usec), [&] { return current->_count > 0; });
+    --current->_waiters;
     if (!acquired)
         return sceTimedOut;
     --current->_count;

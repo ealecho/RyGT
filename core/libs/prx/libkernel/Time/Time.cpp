@@ -189,24 +189,36 @@ extern "C" uint64_t APS5_VABI sceKernelGetTscFrequency(void);
 
 // The game's monotonic nanoseconds: the renderer's guest TSC when it provides one (continuing from
 // the host clock at the moment it was found), else the host clock. Never goes backwards.
+// PERF-RT-189: precompute 64-bit fixed-point reciprocal (1e9 << 64) / freq to replace software
+// 128-bit division (__udivti3) with a single 64x64->128 MUL, and clamp monotonicity per-thread to
+// avoid cross-core CAS cache-line bouncing on hot clock queries.
 static std::uint64_t GuestMonotonicNanos() {
     const GuestTscFn guestTsc = RendererGuestTsc();
     if (guestTsc == nullptr) return GetMonotonicNanos();
     struct Base {
-        std::uint64_t nanos, tsc, frequency;
+        std::uint64_t nanos, tsc, frequency, nsPerTickQ64;
     };
     static const Base base = [&] {
         const std::uint64_t frequency = sceKernelGetTscFrequency();
-        return Base{GetMonotonicNanos(), guestTsc(), frequency};
+        const std::uint64_t q64 = frequency > 1000000000ULL
+            ? static_cast<std::uint64_t>((static_cast<unsigned __int128>(1000000000ULL) << 64) / frequency)
+            : 0ULL;
+        return Base{GetMonotonicNanos(), guestTsc(), frequency, q64};
     }();
     const std::uint64_t currentTsc = guestTsc();
     const std::uint64_t ticks = currentTsc > base.tsc ? currentTsc - base.tsc : 0;
-    const std::uint64_t nanos = base.nanos + static_cast<std::uint64_t>(static_cast<unsigned __int128>(ticks) * 1000000000ULL / base.frequency);
-    static std::atomic<std::uint64_t> last{0};
-    std::uint64_t previous = last.load(std::memory_order_relaxed);
-    while (nanos > previous && !last.compare_exchange_weak(previous, nanos, std::memory_order_relaxed)) {
+    std::uint64_t deltaNanos = 0;
+    if (base.nsPerTickQ64 != 0) {
+        deltaNanos = static_cast<std::uint64_t>((static_cast<unsigned __int128>(ticks) * base.nsPerTickQ64) >> 64);
+    } else if (base.frequency == 1000000000ULL) {
+        deltaNanos = ticks;
+    } else {
+        deltaNanos = static_cast<std::uint64_t>(static_cast<unsigned __int128>(ticks) * 1000000000ULL / base.frequency);
     }
-    return std::max(nanos, previous);
+    const std::uint64_t nanos = base.nanos + deltaNanos;
+    thread_local std::uint64_t last = 0;
+    if (nanos > last) last = nanos;
+    return last;
 }
 #else
 static std::uint64_t GuestMonotonicNanos() {

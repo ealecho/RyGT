@@ -2,6 +2,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/Pthread/include/AddressMutex.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <chrono>
@@ -28,7 +29,7 @@ static constexpr uint32_t EVF_WAITMODE_CLEAR_ALL = 0x10;
 static constexpr uint32_t EVF_WAITMODE_CLEAR_PAT = 0x20;
 
 struct KernelEventFlagPrivate {
-    std::mutex _mutex;
+    RytyThreads::AddressMutex _mutex;
     TimedWait::Condition _changed;
     std::string _name;
     uint64_t _pattern = 0;
@@ -140,6 +141,15 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     std::unique_lock lock(ef->_mutex);
     if (ef->_deleted) return SCE_KERNEL_ERROR_ESRCH;
     if (!ef->_multipleWaiters && ef->_waiters != 0) return SCE_KERNEL_ERROR_EPERM;
+    // PERF-RT-190: immediate fast path avoids DeadlineNanos/waiter bookkeeping when already satisfied.
+    if (IsSatisfied(ef->_pattern, bit_pattern, wait_mode)) {
+        Consume(ef, bit_pattern, wait_mode, result_pat);
+        return SCE_OK;
+    }
+    if (timeout && *timeout == 0) {
+        if (result_pat) *result_pat = ef->_pattern;
+        return SCE_KERNEL_ERROR_ETIMEDOUT;
+    }
     const uint64_t generation = ef->_cancelGeneration;
     if (TraceSync()) std::fprintf(stderr, "[evf] wait %p '%s' want=0x%llx mode=0x%x have=0x%llx timeout=%d caller=%p outer=%p\n", static_cast<void*>(ef), ef->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode, static_cast<unsigned long long>(ef->_pattern), timeout ? static_cast<int>(*timeout) : -1, __builtin_return_address(0), static_cast<void**>(static_cast<void**>(__builtin_frame_address(0))[0])[1]);
     const auto released = [&] { return ef->_deleted || ef->_cancelGeneration != generation || IsSatisfied(ef->_pattern, bit_pattern, wait_mode); };
